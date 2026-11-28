@@ -702,14 +702,17 @@ with tempfile.TemporaryDirectory() as temporary:
     compile_source(root, "concat-encoder-2way",
                    concat_source(),
                    expected_code="h13.unsupported-concat",
-                   expected_message="H13 has no concat encoder")
+                   expected_message="H13 concat is outside the decoded "
+                   "concat envelope")
     compile_source(root, "concat-encoder-8way",
                    concat_source(parts=8),
                    expected_code="h13.unsupported-concat",
-                   expected_message="H13 has no concat encoder")
+                   expected_message="H13 concat covers only two-source "
+                   "tuples")
     compile_source(root, "concat-encoder-8way-tree",
                    concat_tree_source(),
                    expected_code="h13.unsupported-concat",
-                   expected_message="H13 has no concat encoder")
+                   expected_message="H13 concat is outside the decoded "
+                   "concat envelope")
 
     print("h13 layout cli: PASS")

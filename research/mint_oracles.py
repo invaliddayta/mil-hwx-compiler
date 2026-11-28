@@ -931,6 +931,198 @@ def class4_norms() -> list[dict[str, Any]]:
     ]
 
 
+
+
+def class11_layout() -> list[dict[str, Any]]:
+    """Parakeet layout/data-movement forms (class 11): the ops our H13
+    compiler resolves to input aliases (reshape, squeeze, split) refuse
+    when the alias is the returned value - the class-11 question is
+    whether Apple mints a real data-movement program for them. pad is
+    excluded (Apple refuses every form incl. identity, 6/6
+    callback_status=1). tile beyond the four captured runtime-operand
+    forms probes whether the decoded tile envelope widens."""
+    kind = "tensor<fp16, [1, 375, 1024]>"
+    reshape = program(f"{kind} x", [
+        'tensor<int32, [4]> sh = const()[name = string("sh"), '
+        'val = tensor<int32, [4]>([1, 375, 64, 16])];',
+        "tensor<fp16, [1, 375, 64, 16]> y = reshape(x = x, shape = sh)"
+        "[name = string(\"y\")];",
+    ], "y")
+    squeeze = program("tensor<fp16, [1, 375, 1]> x", [
+        'tensor<fp16, [1, 375]> y = squeeze(x = x)'
+        "[name = string(\"y\")];",
+    ], "y")
+    split0 = program("tensor<fp16, [2, 375, 1024]> x", [
+        'tensor<int32, []> ax = const()[name = string("ax"), '
+        'val = tensor<int32, []>(0)];',
+        'tensor<int32, []> ns = const()[name = string("ns"), '
+        'val = tensor<int32, []>(2)];',
+        f"(tensor<fp16, [1, 375, 1024]> a, tensor<fp16, [1, 375, 1024]> b) "
+        "= split(axis = ax, num_splits = ns, x = x)"
+        "[name = string(\"s\")];",
+    ], "a")
+    split1 = program("tensor<fp16, [1, 2, 64]> x", [
+        'tensor<int32, []> ax = const()[name = string("ax"), '
+        'val = tensor<int32, []>(1)];',
+        'tensor<int32, []> ns = const()[name = string("ns"), '
+        'val = tensor<int32, []>(2)];',
+        "(tensor<fp16, [1, 1, 64]> a, tensor<fp16, [1, 1, 64]> b) "
+        "= split(axis = ax, num_splits = ns, x = x)"
+        "[name = string(\"s\")];",
+    ], "a")
+    tile = program("tensor<fp16, [1, 64, 1]> x", [
+        'tensor<int32, [3]> rp = const()[name = string("rp"), '
+        'val = tensor<int32, [3]>([1, 1, 64])];',
+        'tensor<fp16, [1, 64, 64]> y = tile(x = x, reps = rp)'
+        "[name = string(\"y\")];",
+    ], "y")
+    expand = program("tensor<fp16, [1, 375]> x", [
+        'tensor<int32, [1]> ax = const()[name = string("ax"), '
+        'val = tensor<int32, [1]>([1])];',
+        'tensor<fp16, [1, 1, 375]> y = expand_dims(x = x, axes = ax)'
+        "[name = string(\"y\")];",
+    ], "y")
+    concat = program("tensor<fp16, [1, 375, 512]> x, "
+                     "tensor<fp16, [1, 375, 512]> z", [
+        'tensor<int32, []> ax = const()[name = string("ax"), '
+        'val = tensor<int32, []>(2)];',
+        'tensor<bool, []> il = const()[name = string("il"), '
+        'val = tensor<bool, []>(false)];',
+        'tensor<fp16, [1, 375, 1024]> y = concat(axis = ax, '
+        'interleave = il, values = (x, z))'
+        "[name = string(\"y\")];",
+    ], "y")
+    concat_ax0 = program("tensor<fp16, [1, 375, 512]> x, "
+                         "tensor<fp16, [1, 375, 512]> z", [
+        'tensor<int32, []> ax = const()[name = string("ax"), '
+        'val = tensor<int32, []>(0)];',
+        'tensor<bool, []> il = const()[name = string("il"), '
+        'val = tensor<bool, []>(false)];',
+        'tensor<fp16, [2, 375, 512]> y = concat(axis = ax, '
+        'interleave = il, values = (x, z))'
+        "[name = string(\"y\")];",
+    ], "y")
+    concat_ax1 = program("tensor<fp16, [1, 375, 512]> x, "
+                         "tensor<fp16, [1, 375, 512]> z", [
+        'tensor<int32, []> ax = const()[name = string("ax"), '
+        'val = tensor<int32, []>(1)];',
+        'tensor<bool, []> il = const()[name = string("il"), '
+        'val = tensor<bool, []>(false)];',
+        'tensor<fp16, [1, 750, 512]> y = concat(axis = ax, '
+        'interleave = il, values = (x, z))'
+        "[name = string(\"y\")];",
+    ], "y")
+    concat_il = program("tensor<fp16, [1, 375, 512]> x, "
+                        "tensor<fp16, [1, 375, 512]> z", [
+        'tensor<int32, []> ax = const()[name = string("ax"), '
+        'val = tensor<int32, []>(2)];',
+        'tensor<bool, []> il = const()[name = string("il"), '
+        'val = tensor<bool, []>(true)];',
+        'tensor<fp16, [1, 375, 1024]> y = concat(axis = ax, '
+        'interleave = il, values = (x, z))'
+        "[name = string(\"y\")];",
+    ], "y")
+    return [
+        case("layout_reshape_1x375x1024_to_1x375x64x16", "class11_layout",
+             {"operation": "reshape", "shape": [1, 375, 64, 16]}, reshape),
+        case("layout_squeeze_1x375x1_to_1x375", "class11_layout",
+             {"operation": "squeeze", "shape": [1, 375]}, squeeze),
+        case("layout_split_ax0_2x375x1024", "class11_layout",
+             {"operation": "split", "axis": 0,
+              "shape": [1, 375, 1024]}, split0),
+        case("layout_split_ax1_1x2x64", "class11_layout",
+             {"operation": "split", "axis": 1, "shape": [1, 1, 64]},
+             split1),
+        case("layout_tile_1x64x1_reps_1x1x64", "class11_layout",
+             {"operation": "tile", "shape": [1, 64, 64]}, tile),
+        case("layout_expand_dims_1x375_to_1x1x375", "class11_layout",
+             {"operation": "expand_dims", "shape": [1, 1, 375]}, expand),
+        case("layout_concat_ax2_1x375x512x2", "class11_layout",
+             {"operation": "concat", "shape": [1, 375, 1024]}, concat),
+        case("layout_concat_ax0_1x375x512x2", "class11_layout",
+             {"operation": "concat", "shape": [2, 375, 512]}, concat_ax0),
+        case("layout_concat_ax1_1x375x512x2", "class11_layout",
+             {"operation": "concat", "shape": [1, 750, 512]}, concat_ax1),
+        case("layout_concat_ax2_il_1x375x512x2", "class11_layout",
+             {"operation": "concat", "shape": [1, 375, 1024]}, concat_il),
+    ]
+
+
+def index_payload(elements: int) -> bytes:
+    """Per-index fp16 payload (fp16_bits((i+1)&0xFFFF)), the pattern the
+    batched _idx captures use so constant-section packing verifies
+    word-for-word instead of position-wise."""
+    return struct.pack(f"<{elements}H",
+                       *[(i + 1) & 0xFFFF for i in range(elements)])
+
+
+def class9_matmul() -> list[dict[str, Any]]:
+    """Parakeet class 9 probes: rank-4 batched matmul at encoder shapes.
+    The decoded envelope (apple-parity-batched-matmul) covers
+    both-external attention-score geometry only; the encoder's real ops
+    add const-weight projections and non-square columns. These cases ask
+    what Apple mints for each."""
+    def r4(name: str, rows: int, k: int, n: int, const_weight: bool,
+           ty: bool) -> dict[str, Any]:
+        xs, ys = (1, 8, rows, k), (1, 8, rows, n)
+        ws = (1, 8, n, k) if ty else (1, 8, k, n)
+        flag = "true" if ty else "false"
+        body = [
+            'bool f = const()[name = string("f"), val = bool(false)];',
+            f'bool ty = const()[name = string("ty"), val = bool({flag})];',
+        ]
+        args = f"{tensor_type(xs)} x"
+        weights = None
+        desc = {"storage": "none"}
+        if const_weight:
+            weight, elements, _ = weight_constant("w", ws)
+            body.append(weight)
+            weights = blob(index_payload(elements))
+            desc = {
+                "storage": "BLOBFILE", "shape": ws,
+                "payload_bytes": elements * 2,
+                "value": "fp16_bits((index+1)&0xFFFF)",
+                "pattern": "uint16_le_index_plus_one_wrapping",
+            }
+        else:
+            args += f", {tensor_type(ws)} w"
+        body.append(
+            f"{tensor_type(ys)} y = matmul(transpose_x = f, "
+            'transpose_y = ty, x = x, y = w)[name = string("y")];')
+        return case(name, "class9_matmul", {
+            "rows": rows, "reduction": k, "columns": n, "batch": 8,
+            "const_weight": const_weight, "transpose_y": ty,
+        }, program(args, body, "y"), weights, desc)
+    def r3(name: str, rows: int, k: int, n: int, ty: bool) -> dict[str, Any]:
+        # Rank-3 [B,rows,K] @ [B,K,N]: our parse normalizes the leading
+        # dims into B and emits the same program family — this case asks
+        # whether Apple mints the identical stream for the rank-3 form.
+        xs, ys, ws = (8, rows, k), (8, rows, n), (8, k, n)
+        flag = "true" if ty else "false"
+        body = [
+            'bool f = const()[name = string("f"), val = bool(false)];',
+            f'bool ty = const()[name = string("ty"), val = bool({flag})];',
+            f"{tensor_type(ys)} y = matmul(transpose_x = f, "
+            'transpose_y = ty, x = x, y = w)[name = string("y")];',
+        ]
+        args = f"{tensor_type(xs)} x, {tensor_type(ws)} w"
+        return case(name, "class9_matmul", {
+            "rows": rows, "reduction": k, "columns": n, "batch": 8,
+            "const_weight": False, "transpose_y": ty,
+        }, program(args, body, "y"), None, {"storage": "none"})
+    return [
+        r4("mmr4_ext_1x8x375x1024x1024", 375, 1024, 1024, False, False),
+        r4("mmr4_ext_1x8x375x1024x512", 375, 1024, 512, False, False),
+        r4("mmr4_ext_1x8x375x1024x512_ty1", 375, 1024, 512, False, True),
+        r4("mmr4_cw_1x8x375x1024x1024", 375, 1024, 1024, True, False),
+        r4("mmr4_cw_1x8x375x1024x512", 375, 1024, 512, True, False),
+        r4("mmr4_cw_1x8x375x1024x512_ty1", 375, 1024, 512, True, True),
+        r4("mmr4_attnk_1x8x375x64x375", 375, 64, 375, False, False),
+        r4("mmr4_attnv_1x8x375x375x64", 375, 375, 64, False, False),
+        r3("mmr3_ext_8x375x1024x512", 375, 1024, 512, False),
+    ]
+
+
 def campaign() -> list[dict[str, Any]]:
     cases = []
     shapes = [(1, channels, 1, 1) for channels in
@@ -976,6 +1168,9 @@ def campaign() -> list[dict[str, Any]]:
     cases.extend(envelope_campaign())
     cases.extend(boundary_conversions())
     cases.extend(class4_norms())
+
+    cases.extend(class11_layout())
+    cases.extend(class9_matmul())
     cases.extend(exp_scaled_chain(channels) for channels in (64, 512))
     names = [item["name"] for item in cases]
     if len(names) != len(set(names)):
@@ -1036,7 +1231,8 @@ def nonzero_words(data: bytes, cursor: int, size: int) -> dict[str, str]:
                 struct.unpack_from(f"<{size // 4}I", data, cursor)) if value}
 
 
-def parse_hwx(data: bytes, target: str) -> dict[str, Any]:
+def parse_hwx(data: bytes, target: str,
+              raw_sections: dict[str, bytes] | None = None) -> dict[str, Any]:
     if len(data) < 32:
         raise ValueError("HWX Mach-O header is truncated")
     magic, _, subtype, _, command_count, command_bytes, _, _ = struct.unpack_from(
@@ -1136,6 +1332,9 @@ def parse_hwx(data: bytes, target: str) -> dict[str, Any]:
         program["task_section"] = {"offset": start, "size": end - start}
         raw_tasks.extend(tasks)
     descriptors = [decode_task_safely(task, target) for task in raw_tasks]
+    if raw_sections is not None:
+        raw_sections["__const"] = data[
+            constants["offset"]:constants["offset"] + constants["size"]]
     return {
         "hwx_sha256": hashlib.sha256(data).hexdigest(),
         "hwx_bytes": len(data),
@@ -1229,7 +1428,16 @@ def run_case(item: dict[str, Any], target: str, output: Path,
             error = (result.stderr or result.stdout).strip()
             hwx = compiled / "model.hwx"
             if result.returncode == 0 and hwx.is_file():
-                record.update(parse_hwx(hwx.read_bytes(), target))
+                raw: dict[str, bytes] = {}
+                record.update(parse_hwx(hwx.read_bytes(), target, raw))
+                if weights:
+                    (destination.parent /
+                     f"{item['name']}.weights.bin").write_bytes(
+                         (capture / "weights.bin").read_bytes()[128:])
+                    if "__const" in raw:
+                        (destination.parent /
+                         f"{item['name']}.const.bin").write_bytes(
+                             raw["__const"])
                 record["error"] = None
                 status = "decoded"
             else:

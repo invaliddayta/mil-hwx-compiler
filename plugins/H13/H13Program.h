@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace ane::h13 {
@@ -205,6 +206,9 @@ struct BatchedMatmulShape {
 /// True when the decoded batched corpus covers this geometry as one program.
 bool supportsBatchedMatmul(BatchedMatmulShape shape);
 
+/// Every covered batched geometry as a compact list, for diagnostics.
+std::string batchedEnvelopeDescription();
+
 /// Packs a constant weight for a covered packed geometry, byte-exactly as
 /// the decoded sections carry: the template's kernel header, then the
 /// weight matrix — transposed for transpose_y forms — cut into packCols
@@ -377,6 +381,53 @@ bool supportsTileOp(H13TileShape shape);
 
 /// Encodes the captured task stream with its constant section.
 ane::h13::Program encodeTileOp(H13TileShape shape);
+
+/// One decoded layout geometry: a view op the frontend would alias —
+/// reshape, squeeze or expand_dims — minted as a data-movement program by Apple when
+/// the view is the returned surface. Same DMA block family as tile:
+/// input on slot 5, result on slot 4.
+enum class H13LayoutOperation : std::uint8_t {
+    Reshape = 0, Squeeze = 1, ExpandDims = 2
+};
+
+struct H13LayoutShape {
+    H13LayoutOperation operation = H13LayoutOperation::Reshape;
+    std::uint32_t inChannels = 1;
+    std::uint32_t inHeight = 1;
+    std::uint32_t inWidth = 1;
+    std::uint32_t outChannels = 1;
+    std::uint32_t outHeight = 1;
+    std::uint32_t outWidth = 1;
+};
+
+/// True when the decoded layout corpus covers this geometry.
+bool supportsLayoutOp(H13LayoutShape shape);
+
+/// Encodes the captured task stream; the constant section is all-zero.
+ane::h13::Program encodeLayoutOp(H13LayoutShape shape);
+
+/// One decoded concat program: the axis, the interleave flag and the
+/// three CHW surfaces (first input, second input, output) select the
+/// verbatim replay row — 2 tasks non-interleaved, 3 interleaved.
+struct H13ConcatShape {
+    std::uint8_t axis = 0;
+    std::uint8_t interleave = 0;
+    std::uint32_t inChannels = 1;
+    std::uint32_t inHeight = 1;
+    std::uint32_t inWidth = 1;
+    std::uint32_t in2Channels = 1;
+    std::uint32_t in2Height = 1;
+    std::uint32_t in2Width = 1;
+    std::uint32_t outChannels = 1;
+    std::uint32_t outHeight = 1;
+    std::uint32_t outWidth = 1;
+};
+
+/// True when the decoded concat corpus covers this geometry.
+bool supportsConcatOp(H13ConcatShape shape);
+
+/// Encodes the captured task stream; the constant section is all-zero.
+ane::h13::Program encodeConcatOp(H13ConcatShape shape);
 
 }
 

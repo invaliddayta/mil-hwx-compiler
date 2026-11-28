@@ -160,6 +160,28 @@ static BOOL int32TensorScalar(ANEGraphValue *value, long long *result) {
     return int32Literal(literal.callArguments[0].value, result);
 }
 
+static BOOL boolTensorScalar(ANEGraphValue *value, BOOL *result) {
+    if (!value || ![value.producer.operationName isEqualToString:@"const"] ||
+        value.producer.arguments.count ||
+        value.type.kind != ANEValueTypeKindTensor || value.type.shape.count ||
+        value.type.elementType != ANEElementTypeBool) return NO;
+    ANEGraphArgument *literal = value.producer.attributes[@"val"];
+    if (literal.kind != ANEGraphArgumentKindCall ||
+        ![literal.calleeValueType isEqualToValueType:value.type] ||
+        literal.callArguments.count != 1) return NO;
+    ANEGraphArgument *element = literal.callArguments[0].value;
+    if (element.kind != ANEGraphArgumentKindBoolean) return NO;
+    if ([element.text isEqualToString:@"true"]) {
+        *result = YES;
+        return YES;
+    }
+    if ([element.text isEqualToString:@"false"]) {
+        *result = NO;
+        return YES;
+    }
+    return NO;
+}
+
 static NSArray<NSNumber *> *int32TensorElements(ANEGraphValue *value) {
     if (!value || ![value.producer.operationName isEqualToString:@"const"] ||
         value.producer.arguments.count ||
@@ -390,9 +412,7 @@ static BOOL concatPlan(ANEGraphOperation *operation,
                 @"H13 concat result extents off the axis must match the sources",
                 operation, @"h13.invalid-concat-shape");
     }
-    return reject(diagnostics,
-        @"H13 has no concat encoder: every decoded H13 program writes one output surface from one input or a broadcast pair, and the binding ABI carries one contiguous slice per binding, so joining independent sources into one buffer needs a data-movement program the decoded corpus does not hold",
-        operation, @"h13.unsupported-concat");
+    return YES;
 }
 
 /// A MIL transpose resolves to one of three host-side forms: a free alias
@@ -540,6 +560,56 @@ static BOOL transposeParityShapes(ANEGraphOperation *operation,
             @(outputShape->width)];
     if (![result.type.shape isEqualToArray:expectedShape]) return NO;
     return ane::h13::supportsTransposeParity(*inputShape, *outputShape);
+}
+
+/// Whether the decoded corpus lowers this reshape/squeeze as a real
+/// data-movement program rather than the host-side alias: fp16 both
+/// sides, equal element counts, and the Apple-normalized [1,C,H,W]
+/// surface pair covered by a layout table row. The normalized form
+/// strips leading ones below rank 4 then left-pads — the same fold the
+/// oracle tensor descriptors carry.
+static BOOL layoutNormalizeCHW(NSArray<NSNumber *> *shape,
+                               std::uint32_t *channels,
+                               std::uint32_t *height,
+                               std::uint32_t *width) {
+    if (!shape || !shape.count || shape.count > 4) return NO;
+    NSMutableArray<NSNumber *> *dims = [shape mutableCopy];
+    while (dims.count < 4 && dims.count &&
+           [dims[0] unsignedIntegerValue] == 1)
+        [dims removeObjectAtIndex:0];
+    while (dims.count < 4) [dims insertObject:@1 atIndex:0];
+    if ([dims[0] unsignedIntegerValue] != 1) return NO;
+    *channels = [dims[1] unsignedIntValue];
+    *height = [dims[2] unsignedIntValue];
+    *width = [dims[3] unsignedIntValue];
+    return *channels && *height && *width;
+}
+
+static BOOL layoutParityShapes(ANEGraphOperation *operation,
+                               ANEGraphValue *input, ANEGraphValue *result,
+                               ane::h13::H13LayoutShape *shape) {
+    NSString *name = operation.operationName;
+    BOOL reshape = [name isEqualToString:@"reshape"];
+    BOOL expand = [name isEqualToString:@"expand_dims"];
+    if (!reshape && !expand && ![name isEqualToString:@"squeeze"])
+        return NO;
+    if (!input || !result || !fp16Tensor(input) || !fp16Tensor(result))
+        return NO;
+    NSUInteger inElements = 0, outElements = 0;
+    if (!tensorElementCount(input, &inElements) ||
+        !tensorElementCount(result, &outElements) ||
+        inElements != outElements)
+        return NO;
+    shape->operation = reshape
+        ? ane::h13::H13LayoutOperation::Reshape
+        : expand
+        ? ane::h13::H13LayoutOperation::ExpandDims
+        : ane::h13::H13LayoutOperation::Squeeze;
+    return layoutNormalizeCHW(input.type.shape, &shape->inChannels,
+                              &shape->inHeight, &shape->inWidth) &&
+           layoutNormalizeCHW(result.type.shape, &shape->outChannels,
+                              &shape->outHeight, &shape->outWidth) &&
+           ane::h13::supportsLayoutOp(*shape);
 }
 
 /// Whether the decoded corpus lowers this slice_by_index as one 1-task
@@ -2097,6 +2167,65 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         program = ane::h13::encodeSliceParity(sliceIn, sliceOut);
         *inputsOut = @[x];
         *constantsOut = nil;
+
+        *manifestOperationOut = name;
+        return YES;
+    }
+
+    if ([name isEqualToString:@"concat"]) {
+        NSArray<ANEGraphValue *> *sources = concatSources(operation);
+        long long axis = 0;
+        if (!sources || sources.count != 2 || !operation.results.count ||
+            !int32TensorScalar(operation.operands[@"axis"].value, &axis))
+            return reject(diagnostics,
+                @"H13 concat covers only two-source tuples",
+                operation, @"h13.unsupported-concat");
+        if (axis < 0)
+            axis += (long long)sources[0].type.shape.count;
+        ane::h13::H13ConcatShape concat{};
+        concat.axis = static_cast<std::uint8_t>(axis);
+        ANEGraphArgument *interleaveArg = operation.operands[@"interleave"];
+        if (interleaveArg.kind == ANEGraphArgumentKindBoolean) {
+            concat.interleave =
+                [interleaveArg.text isEqualToString:@"true"] ? 1 : 0;
+        } else if (interleaveArg.value) {
+            BOOL interleave = NO;
+            if (!boolTensorScalar(interleaveArg.value, &interleave))
+                return reject(diagnostics,
+                    @"H13 concat interleave is not a static bool",
+                    operation, @"h13.unsupported-concat");
+            concat.interleave = interleave ? 1 : 0;
+        }
+        if (!layoutNormalizeCHW(sources[0].type.shape, &concat.inChannels,
+                              &concat.inHeight, &concat.inWidth) ||
+            !layoutNormalizeCHW(sources[1].type.shape, &concat.in2Channels,
+                              &concat.in2Height, &concat.in2Width) ||
+            !layoutNormalizeCHW(operation.results[0].type.shape,
+                              &concat.outChannels, &concat.outHeight,
+                              &concat.outWidth) ||
+            !ane::h13::supportsConcatOp(concat))
+            return reject(diagnostics,
+                @"H13 concat is outside the decoded concat envelope",
+                operation, @"h13.unsupported-concat");
+        program = ane::h13::encodeConcatOp(concat);
+        *inputsOut = sources;
+        *constantsOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
+
+    if ([name isEqualToString:@"reshape"] ||
+        [name isEqualToString:@"expand_dims"] ||
+        [name isEqualToString:@"squeeze"]) {
+        ane::h13::H13LayoutShape layout{};
+        if (!layoutParityShapes(operation, x, operation.results[0],
+                                &layout))
+            return reject(diagnostics,
+                @"H13 layout view is outside the decoded layout envelope",
+                operation, @"h13.unsupported-layout");
+        program = ane::h13::encodeLayoutOp(layout);
+        *inputsOut = @[x];
+        *constantsOut = nil;
         *manifestOperationOut = name;
         return YES;
     }
@@ -2363,12 +2492,13 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             if (!ane::h13::supportsBatchedMatmul(batched))
                 return reject(diagnostics,
                     [NSString stringWithFormat:
-                        @"H13 batched matmul (B=%lu, rows=%lu, reduction=%lu, columns=%lu, tx=%d, ty=%d, %@ y) is outside the decoded batched envelope, which covers B in {2,4,8,16} at the attention geometries (375,128,749), (375,375,128), and (375,128,375) with their captured flag forms, plus the B=8 head projection (375,1024,128) at transpose_y with identity packing",
+                        @"H13 batched matmul (B=%lu, rows=%lu, reduction=%lu, columns=%lu, tx=%d, ty=%d, %@ y) is outside the decoded batched envelope, which covers: %s",
                         (unsigned long)batched.batch, (unsigned long)batched.rows,
                         (unsigned long)batched.reduction,
                         (unsigned long)batched.columns,
                         batched.transposeX, batched.transposeY,
-                        batched.runtimeWeight ? @"runtime" : @"constant"],
+                        batched.runtimeWeight ? @"runtime" : @"constant",
+                        ane::h13::batchedEnvelopeDescription().c_str()],
                     operation, @"h13.matmul-outside-envelope");
             program = ane::h13::encodeBatchedMatmul(batched,
                 packed.empty() ? nullptr : packed.data(), packed.size());
@@ -3118,8 +3248,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             }
             continue;
         }
-        if ([name isEqualToString:@"concat"])
-            return concatPlan(candidate, diagnostics);
+        if ([name isEqualToString:@"concat"] &&
+            !concatPlan(candidate, diagnostics))
+            return NO;
 
         if ([name isEqualToString:@"transpose"]) {
             H13TransposeViewPlan plan{};
@@ -3399,6 +3530,33 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 return reject(diagnostics,
                     @"H13 cannot lower shape views backed by constant storage",
                     candidate, @"h13.unsupported-constant-view-source");
+            {
+                // A returned view cannot stay an alias (the result needs a
+                // producing program), and Apple mints a real data-movement
+                // program for the covered forms — lower it instead.
+                BOOL returned = NO;
+                for (ANEGraphValue *logical in function.returnValues)
+                    returned = returned ||
+                        [logical.name isEqualToString:
+                            candidate.results[0].name];
+                ane::h13::H13LayoutShape layout{};
+                if (returned &&
+                    layoutParityShapes(candidate, x, candidate.results[0],
+                                       &layout)) {
+                    ANEGraphValue *result = [[ANEGraphValue alloc]
+                        initWithName:candidate.results[0].name
+                               type:candidate.results[0].type];
+                    [operations addObject:[[ANEGraphOperation alloc]
+                        initWithOperationName:name results:@[result]
+                        arguments:arguments
+                        attributes:candidate.attributes
+                        range:candidate.range]];
+                    [manifestValues addObject:result];
+                    [loweredValues setObject:result
+                                      forKey:candidate.results[0]];
+                    continue;
+                }
+            }
             ANEGraphValue *alias = [[ANEGraphValue alloc]
                 initWithName:x.name type:candidate.results[0].type];
             NSNumber *baseOffset = [valueBaseOffsets objectForKey:x];
@@ -3994,6 +4152,12 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 [operation.operationName isEqualToString:@"slice_by_index"] &&
                 sliceParityShapes(operation, operation.operands[@"x"].value,
                     operation.results[0], &sliceIn, &sliceOut);
+            BOOL layoutParity =
+                [operation.operationName isEqualToString:@"reshape"] ||
+                [operation.operationName isEqualToString:@"expand_dims"] ||
+                [operation.operationName isEqualToString:@"squeeze"];
+            BOOL concatParity =
+                [operation.operationName isEqualToString:@"concat"];
             if (tiled) {
                 // The tile program reads its whole input surface and writes
                 // its whole output surface in one program, so both slice
@@ -4031,7 +4195,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                                 elements;
                 }
             } else if (linearParity || ffnChain || transposeParity ||
-                       sliceParity) {
+                       sliceParity || layoutParity) {
                 // Whole-tensor programs: one input slice and one output
                 // slice covering the rank-3 surfaces.
                 NSUInteger xElements = 1;
@@ -4284,6 +4448,10 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         ? @"apple-parity-transpose"
                         : sliceParity
                         ? @"apple-parity-slice"
+                        : concatParity
+                        ? @"apple-parity-concat"
+                        : layoutParity
+                        ? @"apple-parity-layout"
                         : tiled
                         ? @"apple-parity-tile"
                         : booleanLowered
