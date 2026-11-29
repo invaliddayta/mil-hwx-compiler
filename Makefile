@@ -20,7 +20,7 @@ MIL_LEXER_SOURCES := lib/MIL/MILLexer.mm
 MIL_PARSER_SOURCES := lib/MIL/MILSyntax.mm lib/MIL/MILParser.mm lib/MIL/MILPrinter.mm
 GRAPH_SOURCES := lib/IR/ANEGraphIR.mm lib/IR/ANEGraphVerifier.mm lib/MIL/MILGraphImporter.mm
 OP_GRAPH_SOURCES := lib/IR/ANEOperationGraph.mm
-TRANSFORM_SOURCES := lib/Transform/ANENormalizePass.mm lib/Transform/ANEDecomposePass.mm
+TRANSFORM_SOURCES := lib/Transform/ANENormalizePass.mm lib/Transform/ANEDecomposePass.mm lib/Transform/ANEPromoteThroughCastPass.mm
 FUSION_SOURCES := lib/Transform/ANEFusionPass.mm plugins/H16G/H16GTarget.mm
 LEGALIZE_SOURCES := lib/Transform/ANEH16GLegalizePass.mm
 SCHEDULED_SOURCES := lib/IR/ANEScheduledGraph.mm lib/Planning/ANETilePlanner.mm lib/Planning/ANEMemoryPlanner.mm lib/Planning/ANEComposedRegionPlanner.mm lib/Planning/ANEProgramPartition.mm lib/Planning/ANETaskScheduler.mm
@@ -67,6 +67,9 @@ $(BUILD)/test_operation_graph: tests/test_operation_graph.mm $(SUPPORT_SOURCES) 
 
 $(BUILD)/test_graph_transforms: tests/test_graph_transforms.mm $(SUPPORT_SOURCES) lib/IR/ANEGraphIR.mm $(OP_GRAPH_SOURCES) $(TRANSFORM_SOURCES) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -Ilib/IR -Ilib/Transform $^ $(FRAMEWORKS) -o $@
+
+$(BUILD)/test_promote_through_cast: tests/test_promote_through_cast.mm $(SUPPORT_SOURCES) $(MIL_LEXER_SOURCES) $(MIL_PARSER_SOURCES) $(GRAPH_SOURCES) $(OP_GRAPH_SOURCES) $(TRANSFORM_SOURCES) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -Ilib/MIL -Ilib/IR -Ilib/Transform $^ $(FRAMEWORKS) -o $@
 
 $(BUILD)/test_structural_fusion: tests/test_structural_fusion.mm $(SUPPORT_SOURCES) lib/IR/ANEGraphIR.mm $(OP_GRAPH_SOURCES) $(TRANSFORM_SOURCES) $(FUSION_SOURCES) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -Ilib/IR -Ilib/Transform -Iplugins/H16G $^ $(FRAMEWORKS) -o $@
@@ -218,7 +221,7 @@ test-no-pattern-shortcuts: $(BUILD)/mil-hwxc
 $(BUILD)/test_runtime_contract: tests/test_runtime_contract.mm lib/HWX/ANEHWXArtifact.mm lib/HWX/HWXImage.mm lib/IR/ANEGraphIR.mm lib/Runtime/ANEExecutableBundle.mm $(RUNTIME_SOURCES) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -Ilib/IR -Ilib/HWX -Ilib/Runtime $^ $(FRAMEWORKS) -framework IOSurface -ldl -o $@
 
-test: $(BUILD)/test_diagnostics $(BUILD)/test_benchmark_stats $(BUILD)/test_mil_lexer $(BUILD)/test_mil_parser $(BUILD)/test_graph_import $(BUILD)/test_operation_graph $(BUILD)/test_graph_transforms $(BUILD)/test_structural_fusion $(BUILD)/test_h16g_legalization $(BUILD)/test_hwx_planning $(BUILD)/test_structured_td_encoding $(BUILD)/test_program_partition $(BUILD)/test_program_composition $(BUILD)/test_hwx_object_writer $(BUILD)/test_h16g_constant_packing $(BUILD)/test_staged_conv_compiler $(BUILD)/test_pass_manager $(BUILD)/test_plugin_registry $(BUILD)/test_compiler_e2e $(BUILD)/test_runtime_contract test-cli test-no-pattern-shortcuts
+test: $(BUILD)/test_diagnostics $(BUILD)/test_benchmark_stats $(BUILD)/test_mil_lexer $(BUILD)/test_mil_parser $(BUILD)/test_graph_import $(BUILD)/test_operation_graph $(BUILD)/test_graph_transforms $(BUILD)/test_promote_through_cast $(BUILD)/test_structural_fusion $(BUILD)/test_h16g_legalization $(BUILD)/test_hwx_planning $(BUILD)/test_structured_td_encoding $(BUILD)/test_program_partition $(BUILD)/test_program_composition $(BUILD)/test_hwx_object_writer $(BUILD)/test_h16g_constant_packing $(BUILD)/test_staged_conv_compiler $(BUILD)/test_pass_manager $(BUILD)/test_plugin_registry $(BUILD)/test_compiler_e2e $(BUILD)/test_runtime_contract test-cli test-no-pattern-shortcuts
 	$(BUILD)/test_diagnostics
 	$(BUILD)/test_benchmark_stats
 	$(BUILD)/test_mil_lexer
@@ -226,6 +229,7 @@ test: $(BUILD)/test_diagnostics $(BUILD)/test_benchmark_stats $(BUILD)/test_mil_
 	$(BUILD)/test_graph_import
 	$(BUILD)/test_operation_graph
 	$(BUILD)/test_graph_transforms
+	$(BUILD)/test_promote_through_cast
 	$(BUILD)/test_structural_fusion
 	$(BUILD)/test_h16g_legalization
 	$(BUILD)/test_hwx_planning
