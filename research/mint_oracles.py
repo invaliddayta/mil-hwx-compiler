@@ -1142,7 +1142,8 @@ def campaign() -> list[dict[str, Any]]:
             cases.extend(binary_constant(operation, channels, storage)
                          for storage in ("inline", "blob", "scalar"))
     for operation in ("relu", "sigmoid", "tanh", "gelu", "silu", "exp", "log",
-                      "sqrt", "rsqrt", "clip", "leaky_relu", "elu"):
+                      "sqrt", "rsqrt", "clip", "leaky_relu", "elu",
+                      "hardswish", "softplus", "mish", "hardsigmoid"):
         cases.extend(unary(operation, channels) for channels in (64, 512))
     for operation in ("reduce_sum", "reduce_max", "reduce_mean"):
         cases.extend(reduction(operation, axes) for axes in ((1,), (2, 3)))

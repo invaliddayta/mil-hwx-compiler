@@ -721,6 +721,15 @@ def _execute(operation, environment, model_root):
         return Tensor("fp16", tuple(value.shape), tuple(
             fp16(item if item > 0 else alpha * math.expm1(item))
             for item in value.values))
+    if name == "softplus":
+        value = _tensor(arguments["x"])
+        if value.dtype != "fp16" or tuple(value.shape) != tuple(operation.result_type.shape):
+            raise ValueError("softplus requires an fp16 tensor at its declared shape")
+        beta = float(arguments.get("beta", 1.0))
+        threshold = float(arguments.get("threshold", 20.0))
+        return Tensor("fp16", tuple(value.shape), tuple(
+            fp16(item * beta if item * beta > threshold else math.log1p(math.exp(item * beta)) / beta)
+            for item in value.values))
     if name == "matmul":
         return _matmul(arguments["x"], arguments["y"], bool(arguments.get("transpose_x", False)),
                        bool(arguments.get("transpose_y", False)), operation.result_type)

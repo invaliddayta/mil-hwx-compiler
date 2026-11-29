@@ -37,6 +37,7 @@ enum class UnaryOperation {
     GeluSigmoidApproximation,
     GeluTanhApproximation,
     Elu,
+    Softplus,
 };
 
 enum class NormOperation { Softmax, LayerNorm, ReduceSum, ReduceMax, ReduceMean };

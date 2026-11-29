@@ -2,7 +2,7 @@
   "case": "boundary_quantize_fp16_to_int8",
   "compiler": {
     "command": [
-      "/Users/joshuawarren/recurrent-mint/ane-compile-hwx",
+      "ane-compile-hwx",
       "CAPTURE_DIR",
       "OUTPUT_DIR",
       "h16"
@@ -11,7 +11,7 @@
     "driver_sha256": "4a393884506984441059507980a6e5094792e4c8d3e7f100c315a93873ea127c",
     "host": "MacStudio.local",
     "platform": "macOS-26.6.2-arm64-arm-64bit",
-    "tool": "/Users/joshuawarren/recurrent-mint/ane-compile-hwx",
+    "tool": "ane-compile-hwx",
     "tool_sha256": "2060776c98e385d091ca244a2083be25919ed0c340ba1c8c89840208473b05d5"
   },
   "constant_section": {

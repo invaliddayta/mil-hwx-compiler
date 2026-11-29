@@ -99,6 +99,7 @@ static BOOL binaryEncoding(NSString *name, ane::h14::BinaryOperation *encoding) 
 static BOOL unaryEncoding(NSString *name, ane::h14::UnaryOperation *encoding) {
     if ([name isEqualToString:@"abs"]) *encoding = ane::h14::UnaryOperation::Absolute;
     else if ([name isEqualToString:@"elu"]) *encoding = ane::h14::UnaryOperation::Elu;
+    else if ([name isEqualToString:@"softplus"]) *encoding = ane::h14::UnaryOperation::Softplus;
     else if ([name isEqualToString:@"exp"]) *encoding = ane::h14::UnaryOperation::Exponential;
     else if ([name isEqualToString:@"gelu"]) *encoding = ane::h14::UnaryOperation::Gelu;
     else if ([name isEqualToString:@"leaky_relu"]) *encoding = ane::h14::UnaryOperation::LeakyRelu;
