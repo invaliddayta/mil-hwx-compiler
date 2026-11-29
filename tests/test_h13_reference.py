@@ -288,6 +288,28 @@ def test_reduce_softmax_and_layer_norm():
     assert abs(a + 1.0) < 1e-2 and abs(b - 1.0) < 1e-2, (a, b)
 
 
+def test_elu():
+    mil = """program(1.3)
+{
+  func main<ios18>(tensor<fp16, [1, 4]> x) {
+    tensor<fp16, [1, 4]> y = elu(x = x, alpha = fp32(1.0))[name = string("y")];
+  } -> (y);
+}
+"""
+    output = h13_reference.evaluate(mil, Path("."), {"x": fp16([2.0, -1.0, -8.0, 0.5])})
+    got = values(output["y"])
+    want = [2.0, -0.63212055, -0.99966454, 0.5]
+    for actual, expected in zip(got, want):
+        assert abs(actual - expected) < 1e-3, (actual, expected)
+    mil = mil.replace("alpha = fp32(1.0)", "alpha = fp32(0.25)")
+    output = h13_reference.evaluate(mil, Path("."), {"x": fp16([2.0, -4.0, -8.0, 0.5])})
+    got = values(output["y"])
+    # alpha scales the negative branch only.
+    assert abs(got[0] - 2.0) < 1e-6 and got[3] == 0.5
+    assert abs(got[1] - (0.25 * (0.01831564 - 1.0))) < 1e-3
+    assert abs(got[2] - (0.25 * -0.999665)) < 1e-3
+
+
 def test_layer_norm_refuses_affine_terms():
     mil = """program(1.3)
 {

@@ -713,6 +713,14 @@ def _execute(operation, environment, model_root):
     if name == "clip":
         lower = _binary("maximum", arguments["x"], arguments["alpha"], operation.result_type)
         return _binary("minimum", lower, arguments["beta"], operation.result_type)
+    if name == "elu":
+        value = _tensor(arguments["x"])
+        if value.dtype != "fp16" or tuple(value.shape) != tuple(operation.result_type.shape):
+            raise ValueError("elu requires an fp16 tensor at its declared shape")
+        alpha = float(arguments.get("alpha", 1.0))
+        return Tensor("fp16", tuple(value.shape), tuple(
+            fp16(item if item > 0 else alpha * math.expm1(item))
+            for item in value.values))
     if name == "matmul":
         return _matmul(arguments["x"], arguments["y"], bool(arguments.get("transpose_x", False)),
                        bool(arguments.get("transpose_y", False)), operation.result_type)

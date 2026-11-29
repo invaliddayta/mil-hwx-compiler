@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""H14 unary programs (abs, exp, gelu, leaky_relu, rsqrt, sigmoid, silu, sqrt, tanh) compile to fixed bytes with the layout of the programs that ran.
+"""H14 unary programs (abs, elu, exp, gelu, leaky_relu, rsqrt, sigmoid, silu, sqrt, tanh) compile to fixed bytes with the layout of the programs that ran.
 
 The MIL is the oracle record's own (research/oracles/h14/unary_<op>_c<C>.json, error null). The programs hold no weights, so the whole
 program is pinned: its size and sha256. The test also checks the header layout that `ane-run` and the device runs rely on: one input and one
@@ -39,6 +39,8 @@ EXPECTED = {  # case: (program bytes, sha256 of the whole program)
     "unary_abs_c4096": (20736, "5a26389a9e2df618be38dc053b032288ee4ba762b3f282cf489d25dc0a6df191"),
     "unary_abs_c512": (20736, "9327a678c3ae29c343abd2a23539897158e8c2c4e9a30b45ed903215eea0268b"),
     "unary_abs_c64": (20736, "bcbfd0a70370c026c0cf49faa443bbb0fc4d4ceb93a995b738d79de65762a332"),
+    "unary_elu_c512": (4480, "158e21b6f0aa2464ebd3274c863fbcb56e851f1ba96e5365d80e0a881ea91765"),
+    "unary_elu_c64": (4480, "d38f14e7c5ce548e46fa06e8c9edd0d9329b8c9b8732c2c5e484a636e85b0eb1"),
     "unary_exp_c512": (4480, "8599331bcf5da53bbbe018045b8f2bbd9907c59d02a6a4d556336ccaa36b83db"),
     "unary_exp_c64": (4480, "e0465c7c74733e651b101fbb6e591be96f8e2193d82afc68ee4d2dddaad8baba"),
     "unary_gelu_c512": (4480, "0721ecf5664c34e625b5436e9ce12504ae2c8cd21c6be40e5d7d84255d51cff4"),

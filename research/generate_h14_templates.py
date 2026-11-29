@@ -48,7 +48,7 @@ UNARY_OPERATIONS = {"abs": 0, "exp": 1, "gelu": 2, "leaky_relu": 3, "relu": 4,
                     # Apple emits a different program per gelu mode, so each
                     # approximation is its own encoder operation.
                     "gelu_sigmoid_approximation": 10,
-                    "gelu_tanh_approximation": 11}
+                    "gelu_tanh_approximation": 11, "elu": 12}
 GELU_MODES = {"EXACT": "gelu",
               "SIGMOID_APPROXIMATION": "gelu_sigmoid_approximation",
               "TANH_APPROXIMATION": "gelu_tanh_approximation"}

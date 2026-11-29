@@ -98,6 +98,7 @@ static BOOL binaryEncoding(NSString *name, ane::h14::BinaryOperation *encoding) 
 
 static BOOL unaryEncoding(NSString *name, ane::h14::UnaryOperation *encoding) {
     if ([name isEqualToString:@"abs"]) *encoding = ane::h14::UnaryOperation::Absolute;
+    else if ([name isEqualToString:@"elu"]) *encoding = ane::h14::UnaryOperation::Elu;
     else if ([name isEqualToString:@"exp"]) *encoding = ane::h14::UnaryOperation::Exponential;
     else if ([name isEqualToString:@"gelu"]) *encoding = ane::h14::UnaryOperation::Gelu;
     else if ([name isEqualToString:@"leaky_relu"]) *encoding = ane::h14::UnaryOperation::LeakyRelu;
@@ -535,14 +536,17 @@ static BOOL parityPlan(ANEGraphOperation *operation,
     NSUInteger shapeCount = parityShapes(operation.results[0], shapes);
     if (!shapeCount || !tensor(x, operation.results[0].type.shape)) return NO;
     BOOL leaky = [name isEqualToString:@"leaky_relu"];
+    BOOL elu = [name isEqualToString:@"elu"];
     BOOL gelu = [name isEqualToString:@"gelu"];
     BOOL rsqrt = [name isEqualToString:@"rsqrt"];
     if (unaryEncoding(name, &candidate.unaryOperation)) {
         uint16_t alphaBits = 0;
         float epsilon = 0.0f, alpha = 0.0f;
-        if (operation.arguments.count != (leaky || gelu || rsqrt ? 2u : 1u) ||
+        if (operation.arguments.count != (leaky || elu || gelu || rsqrt ? 2u : 1u) ||
             (leaky && (!fp32Attribute(operation.arguments[@"alpha"], &alpha) ||
                        (alphaBits = fp16Bits(alpha)) != 0x3000)) ||
+            (elu && (!fp32Attribute(operation.arguments[@"alpha"], &alpha) ||
+                     (alphaBits = fp16Bits(alpha)) != 0x3c00)) ||
             (gelu && !geluEncoding(stringArgument(operation.arguments[@"mode"]),
                                    &candidate.unaryOperation)) ||
             (rsqrt && (!fp32Attribute(operation.arguments[@"epsilon"], &epsilon) ||

@@ -197,6 +197,7 @@ def unary(operation: str, channels: int) -> dict[str, Any]:
         "rsqrt": ", epsilon = fp32(0.000001)",
         "clip": ", alpha = fp32(-1.0), beta = fp32(1.0)",
         "leaky_relu": ", alpha = fp32(0.125)",
+        "elu": ", alpha = fp32(1.0)",
     }.get(operation, "")
     mil = program(
         f"{kind} x",
@@ -1141,7 +1142,7 @@ def campaign() -> list[dict[str, Any]]:
             cases.extend(binary_constant(operation, channels, storage)
                          for storage in ("inline", "blob", "scalar"))
     for operation in ("relu", "sigmoid", "tanh", "gelu", "silu", "exp", "log",
-                      "sqrt", "rsqrt", "clip", "leaky_relu"):
+                      "sqrt", "rsqrt", "clip", "leaky_relu", "elu"):
         cases.extend(unary(operation, channels) for channels in (64, 512))
     for operation in ("reduce_sum", "reduce_max", "reduce_mean"):
         cases.extend(reduction(operation, axes) for axes in ((1,), (2, 3)))

@@ -19,7 +19,7 @@ Training adds a gradient-range problem. Loss scaling can keep small FP16 gradien
 
 ## Transcendentals come from fp16 lookup tables
 
-Apple's compiler does not emit a polynomial for a nonlinearity; it ships a table in the object's constant section. Seven unary operations — `sigmoid`, `tanh`, `gelu`, `silu`, `exp`, `sqrt`, `rsqrt` — carry a 128-byte fp16 block, and `softmax` carries the exponential table plus, when it reduces the channel or height axis, a reciprocal table. **Evidence: high for the recorded sections.** See [oracle-diff.md](../../research/oracle-diff.md) and the normalization section of [h13-td-fields.md](../../research/h13-td-fields.md).
+Apple's compiler does not emit a polynomial for a nonlinearity; it ships a table in the object's constant section. Eight unary operations — `sigmoid`, `tanh`, `gelu`, `silu`, `exp`, `sqrt`, `rsqrt`, `elu` — carry a 128-byte fp16 block, and `softmax` carries the exponential table plus, when it reduces the channel or height axis, a reciprocal table. **Evidence: high for the recorded sections.** See [oracle-diff.md](../../research/oracle-diff.md) and the normalization section of [h13-td-fields.md](../../research/h13-td-fields.md).
 
 Consequences that matter for accuracy work:
 

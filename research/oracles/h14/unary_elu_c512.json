@@ -1,0 +1,536 @@
+{
+  "case": "unary_elu_c512",
+  "compiler": {
+    "command": [
+      "/tmp/h13-oracle/bin/ane-compile-hwx",
+      "CAPTURE_DIR",
+      "OUTPUT_DIR",
+      "h14"
+    ],
+    "decoder_sha256": "789f5df961cd62d19199539718cbf7b4c4ff6fed93b761358eb4d050f320fb11",
+    "driver_sha256": "0c9e815402c8e17d1711ad52d2361ee06616fc813537c5c639fa1ae24d16de95",
+    "host": "MacStudio.local",
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "tool": "/tmp/h13-oracle/bin/ane-compile-hwx",
+    "tool_sha256": "2060776c98e385d091ca244a2083be25919ed0c340ba1c8c89840208473b05d5"
+  },
+  "constant_section": {
+    "chunk_bytes": 2048,
+    "chunk_count": 1,
+    "chunks": [
+      {
+        "nonzero_bytes": 72,
+        "offset": 0,
+        "sha256": "2b4ae15e2bd64ee602a90e8f8afeb700dfa31bfb57a07f7aa7ac23d831ab5663",
+        "size": 128
+      }
+    ],
+    "nonzero_bytes": 72,
+    "nonzero_fp16_words": [
+      {
+        "index": 0,
+        "value": -8.0
+      },
+      {
+        "index": 1,
+        "value": "+inf"
+      },
+      {
+        "index": 2,
+        "value": -1.0
+      },
+      {
+        "index": 3,
+        "value": "+inf"
+      },
+      {
+        "index": 4,
+        "value": -0.99951171875
+      },
+      {
+        "index": 5,
+        "value": -0.99951171875
+      },
+      {
+        "index": 6,
+        "value": -0.99951171875
+      },
+      {
+        "index": 7,
+        "value": -0.99951171875
+      },
+      {
+        "index": 8,
+        "value": -0.9990234375
+      },
+      {
+        "index": 9,
+        "value": -0.9990234375
+      },
+      {
+        "index": 10,
+        "value": -0.99853515625
+      },
+      {
+        "index": 11,
+        "value": -0.998046875
+      },
+      {
+        "index": 12,
+        "value": -0.99755859375
+      },
+      {
+        "index": 13,
+        "value": -0.99658203125
+      },
+      {
+        "index": 14,
+        "value": -0.99609375
+      },
+      {
+        "index": 15,
+        "value": -0.99462890625
+      },
+      {
+        "index": 16,
+        "value": -0.9931640625
+      },
+      {
+        "index": 17,
+        "value": -0.9912109375
+      },
+      {
+        "index": 18,
+        "value": -0.98876953125
+      },
+      {
+        "index": 19,
+        "value": -0.98583984375
+      },
+      {
+        "index": 20,
+        "value": -0.9814453125
+      },
+      {
+        "index": 21,
+        "value": -0.9765625
+      },
+      {
+        "index": 22,
+        "value": -0.9697265625
+      },
+      {
+        "index": 23,
+        "value": -0.96142578125
+      },
+      {
+        "index": 24,
+        "value": -0.9501953125
+      },
+      {
+        "index": 25,
+        "value": -0.93603515625
+      },
+      {
+        "index": 26,
+        "value": -0.91796875
+      },
+      {
+        "index": 27,
+        "value": -0.89453125
+      },
+      {
+        "index": 28,
+        "value": -0.86474609375
+      },
+      {
+        "index": 29,
+        "value": -0.826171875
+      },
+      {
+        "index": 30,
+        "value": -0.77685546875
+      },
+      {
+        "index": 31,
+        "value": -0.71337890625
+      },
+      {
+        "index": 32,
+        "value": -0.63232421875
+      },
+      {
+        "index": 33,
+        "value": -0.52783203125
+      },
+      {
+        "index": 34,
+        "value": -0.3935546875
+      },
+      {
+        "index": 35,
+        "value": -0.22119140625
+      },
+      {
+        "index": 38,
+        "value": -1.0
+      },
+      {
+        "index": 39,
+        "value": 1.0
+      },
+      {
+        "index": 41,
+        "value": 1.1920928955078125e-07
+      },
+      {
+        "index": 42,
+        "value": 1.1920928955078125e-07
+      }
+    ],
+    "prefix_128_nonzero_bytes": 72,
+    "prefix_128_sha256": "2b4ae15e2bd64ee602a90e8f8afeb700dfa31bfb57a07f7aa7ac23d831ab5663",
+    "sha256": "2b4ae15e2bd64ee602a90e8f8afeb700dfa31bfb57a07f7aa7ac23d831ab5663",
+    "size": 128,
+    "tail_after_128_nonzero_bytes": 0
+  },
+  "error": null,
+  "family": "unary",
+  "hwx_bytes": 32768,
+  "hwx_sha256": "5ed34e45213e30b056298edff8ce3f61acc4a2b3c948c6c9e3cd82367c2ffb9a",
+  "kernel_section": null,
+  "mil": "program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n  func main<ios18>(tensor<fp16, [1, 512, 1, 1]> x) {\n    tensor<fp16, [1, 512, 1, 1]> y = elu(x = x, alpha = fp32(1.0))[name = string(\"y\")];\n  } -> (y);\n}\n",
+  "parameters": {
+    "operation": "elu",
+    "shape": [
+      1,
+      512,
+      1,
+      1
+    ]
+  },
+  "program_count": 1,
+  "program_descriptor": {
+    "command_size": 2192,
+    "constant_address": "0x30010100",
+    "kind": 4,
+    "resource_addresses": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x30000000"
+    ],
+    "task_count": 1,
+    "task_section": {
+      "offset": 0,
+      "size": 240
+    },
+    "text_address": "0x30010000",
+    "text_words": 60,
+    "trailing_words": [
+      "0x30010000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000004",
+      "0x0000003c",
+      "0x00000000",
+      "0x00000000",
+      "0x00000001",
+      "0x00000000",
+      "0xffffffff",
+      "0xffffffff",
+      "0x00000000",
+      "0x0000ffff",
+      "0x00000888",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000011",
+      "0x00000000",
+      "0x00000003",
+      "0x00000000",
+      "0x00000001",
+      "0x00000000",
+      "0x00000009",
+      "0x00000008",
+      "0x00000002",
+      "0x00000000",
+      "0x6e69616d",
+      "0x00000000"
+    ]
+  },
+  "program_descriptor_words": [
+    {
+      "0x000": "0x00000004",
+      "0x004": "0x00000890",
+      "0x008": "0x00000004",
+      "0x00c": "0x0000021e",
+      "0x010": "0x30010000",
+      "0x020": "0x30010100",
+      "0x050": "0x30000000",
+      "0x060": "0x30008000",
+      "0x810": "0x30010000",
+      "0x820": "0x00000004",
+      "0x824": "0x0000003c",
+      "0x830": "0x00000001",
+      "0x838": "0xffffffff",
+      "0x83c": "0xffffffff",
+      "0x844": "0x0000ffff",
+      "0x848": "0x00000888",
+      "0x860": "0x00000011",
+      "0x868": "0x00000003",
+      "0x870": "0x00000001",
+      "0x878": "0x00000009",
+      "0x87c": "0x00000008",
+      "0x880": "0x00000002",
+      "0x888": "0x6e69616d"
+    }
+  ],
+  "programs": [
+    {
+      "command_size": 2192,
+      "constant_address": "0x30010100",
+      "kind": 4,
+      "resource_addresses": [
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x30000000"
+      ],
+      "task_count": 1,
+      "task_section": {
+        "offset": 0,
+        "size": 240
+      },
+      "text_address": "0x30010000",
+      "text_words": 60,
+      "trailing_words": [
+        "0x30010000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000004",
+        "0x0000003c",
+        "0x00000000",
+        "0x00000000",
+        "0x00000001",
+        "0x00000000",
+        "0xffffffff",
+        "0xffffffff",
+        "0x00000000",
+        "0x0000ffff",
+        "0x00000888",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000011",
+        "0x00000000",
+        "0x00000003",
+        "0x00000000",
+        "0x00000001",
+        "0x00000000",
+        "0x00000009",
+        "0x00000008",
+        "0x00000002",
+        "0x00000000",
+        "0x6e69616d",
+        "0x00000000"
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "source_commit": "1f38292010fe480004517c2a6f51e0f80e2869a9",
+  "target": "h14",
+  "task_decode_errors": 0,
+  "task_descriptors": [
+    {
+      "blocks": {
+        "0x00000": {
+          "name": "common",
+          "words": {
+            "0x00000": "0x00010001",
+            "0x0000c": "0x00000200",
+            "0x00010": "0x00000200",
+            "0x00014": "0x00010001",
+            "0x0001c": "0x00000000",
+            "0x00028": "0x00014001",
+            "0x0002c": "0x00000001",
+            "0x00038": "0x00200001",
+            "0x0003c": "0x00100000"
+          }
+        },
+        "0x00500": {
+          "name": "l2",
+          "words": {
+            "0x00504": "0x00500172",
+            "0x0050c": "0x00000010",
+            "0x00510": "0x00002000",
+            "0x00514": "0x00002000",
+            "0x00518": "0x00002000",
+            "0x00530": "0x0050017a",
+            "0x00534": "0x00002000"
+          }
+        },
+        "0x00d00": {
+          "name": "ne",
+          "words": {
+            "0x00d00": "0x00010082",
+            "0x00d04": "0x00121c0c",
+            "0x00d10": "0x00003c00"
+          }
+        },
+        "0x01100": {
+          "name": "tile_dma_src",
+          "words": {
+            "0x01100": "0x00000e21",
+            "0x01108": "0x000000ce",
+            "0x01110": "0x00000000",
+            "0x01114": "0x00000000",
+            "0x0111c": "0x00000040",
+            "0x01150": "0x01002031"
+          }
+        },
+        "0x01500": {
+          "name": "tile_dma_dst",
+          "words": {
+            "0x01500": "0x01000e31",
+            "0x01508": "0x00000000",
+            "0x0150c": "0x00000000",
+            "0x01514": "0x00000040",
+            "0x01520": "0x01302031"
+          }
+        },
+        "0x01900": {
+          "name": "kernel_dma_src",
+          "words": {
+            "0x01900": "0x000102c0",
+            "0x019e4": "0x00000021",
+            "0x019f4": "0x00000000",
+            "0x01a00": "0x00000000",
+            "0x01a04": "0x00000000",
+            "0x01a14": "0x00000080"
+          }
+        }
+      },
+      "header_words": [
+        "0x00380000",
+        "0x00000002",
+        "0x0000002a",
+        "0x00000000",
+        "0x00fff868",
+        "0x00000000",
+        "0x00000000",
+        "0x00050001"
+      ],
+      "records": [
+        {
+          "address": "0x01900",
+          "count": 1,
+          "header": "0x00000640"
+        },
+        {
+          "address": "0x019e4",
+          "count": 2,
+          "header": "0x84000679"
+        },
+        {
+          "address": "0x00000",
+          "count": 9,
+          "header": "0xb32e0000"
+        },
+        {
+          "address": "0x01100",
+          "count": 3,
+          "header": "0x80210440"
+        },
+        {
+          "address": "0x01150",
+          "count": 1,
+          "header": "0x00000454"
+        },
+        {
+          "address": "0x00504",
+          "count": 7,
+          "header": "0x860f0141"
+        },
+        {
+          "address": "0x00d00",
+          "count": 3,
+          "header": "0x80048340"
+        },
+        {
+          "address": "0x01500",
+          "count": 3,
+          "header": "0x80480540"
+        },
+        {
+          "address": "0x01a00",
+          "count": 2,
+          "header": "0x20808680"
+        },
+        {
+          "address": "0x019f4",
+          "count": 1,
+          "header": "0x2080067d"
+        },
+        {
+          "address": "0x01110",
+          "count": 2,
+          "header": "0x22008444"
+        },
+        {
+          "address": "0x01508",
+          "count": 2,
+          "header": "0x22808542"
+        }
+      ],
+      "size_bytes": 224
+    }
+  ],
+  "tensor_descriptors": [
+    {
+      "binding": 1,
+      "element_code": 5,
+      "shape": [
+        1,
+        512,
+        1,
+        1
+      ],
+      "strides": [
+        32768,
+        64,
+        64,
+        2
+      ],
+      "total_bytes": 32768
+    },
+    {
+      "binding": 2,
+      "element_code": 5,
+      "shape": [
+        1,
+        512,
+        1,
+        1
+      ],
+      "strides": [
+        32768,
+        64,
+        64,
+        2
+      ],
+      "total_bytes": 32768
+    }
+  ],
+  "weights": {
+    "storage": "none"
+  }
+}

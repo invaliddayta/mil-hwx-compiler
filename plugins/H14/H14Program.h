@@ -36,6 +36,7 @@ enum class UnaryOperation {
     /// Apple emits a different program per gelu mode.
     GeluSigmoidApproximation,
     GeluTanhApproximation,
+    Elu,
 };
 
 enum class NormOperation { Softmax, LayerNorm, ReduceSum, ReduceMax, ReduceMean };

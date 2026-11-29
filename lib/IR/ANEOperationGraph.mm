@@ -20,6 +20,7 @@ static ANEOperationKind classifyOperation(NSString *name) {
             @"sigmoid": @(ANEOperationKindLUT),
             @"tanh": @(ANEOperationKindLUT),
             @"gelu": @(ANEOperationKindLUT),
+            @"elu": @(ANEOperationKindLUT),
             @"silu": @(ANEOperationKindLUT),
             @"exp": @(ANEOperationKindLUT),
             @"log": @(ANEOperationKindLUT),

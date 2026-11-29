@@ -135,8 +135,8 @@ def name_oracles():
 
 def main():
     oracles = selected_oracles(PREFIX)
-    assert len(oracles) == 165, \
-        f"expected 165 decoded {TARGET} elementwise oracles, found {len(oracles)}"
+    assert len(oracles) == 167, \
+        f"expected 167 decoded {TARGET} elementwise oracles, found {len(oracles)}"
     families = {oracle["family"] for oracle in oracles}
     with tempfile.TemporaryDirectory(prefix=f"{PREFIX}-parity-") as directory:
         root = Path(directory)

@@ -2654,8 +2654,108 @@ static constexpr std::uint32_t kH17Text146[] = {
     0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
 
-// unary_exp_c512
+// unary_elu_c512
 static constexpr std::uint32_t kH17Text147[] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
+    0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
+    0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
+    0x00000001, 0x00000200, 0x00014000, 0x00000001, 0x00200000, 0x00000000, 0x00200000, 0x80081342,
+    0x000000ce, 0x00000040, 0x0000135a, 0x01002031, 0x00009041, 0x00500172, 0x00500130, 0x98039045,
+    0x00000010, 0x00002000, 0x00002000, 0x00002000, 0x0050017a, 0x00002000, 0x80049240, 0x00010082,
+    0x00123c0c, 0x00003c00, 0x80801445, 0x00000040, 0x01302031, 0x83109640, 0x00000012, 0x00a000a0,
+    0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
+    0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
+};
+static constexpr ConstantRun kH17Kernel147[] = {
+    {0, 0xc800, 1},
+    {1, 0x7c00, 1},
+    {2, 0xbc00, 1},
+    {3, 0x7c00, 1},
+    {4, 0xbbff, 4},
+    {8, 0xbbfe, 2},
+    {10, 0xbbfd, 1},
+    {11, 0xbbfc, 1},
+    {12, 0xbbfb, 1},
+    {13, 0xbbf9, 1},
+    {14, 0xbbf8, 1},
+    {15, 0xbbf5, 1},
+    {16, 0xbbf2, 1},
+    {17, 0xbbee, 1},
+    {18, 0xbbe9, 1},
+    {19, 0xbbe3, 1},
+    {20, 0xbbda, 1},
+    {21, 0xbbd0, 1},
+    {22, 0xbbc2, 1},
+    {23, 0xbbb1, 1},
+    {24, 0xbb9a, 1},
+    {25, 0xbb7d, 1},
+    {26, 0xbb58, 1},
+    {27, 0xbb28, 1},
+    {28, 0xbaeb, 1},
+    {29, 0xba9c, 1},
+    {30, 0xba37, 1},
+    {31, 0xb9b5, 1},
+    {32, 0xb90f, 1},
+    {33, 0xb839, 1},
+    {34, 0xb64c, 1},
+    {35, 0xb314, 1},
+    {38, 0xbc00, 1},
+    {39, 0x3c00, 1},
+    {41, 0x0002, 2},
+};
+
+// unary_elu_c64
+static constexpr std::uint32_t kH17Text148[] = {
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
+    0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
+    0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
+    0x00000001, 0x00000040, 0x00014000, 0x00000001, 0x00200000, 0x00000000, 0x00200000, 0x80081342,
+    0x000000ce, 0x00000040, 0x0000135a, 0x01002031, 0x00009041, 0x00500172, 0x00500130, 0x98039045,
+    0x00000010, 0x00000400, 0x00000400, 0x00000400, 0x0050017a, 0x00000400, 0x80049240, 0x00010082,
+    0x00123c0c, 0x00003c00, 0x80801445, 0x00000040, 0x01302031, 0x83109640, 0x00000012, 0x00a000a0,
+    0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
+    0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
+};
+static constexpr ConstantRun kH17Kernel148[] = {
+    {0, 0xc800, 1},
+    {1, 0x7c00, 1},
+    {2, 0xbc00, 1},
+    {3, 0x7c00, 1},
+    {4, 0xbbff, 4},
+    {8, 0xbbfe, 2},
+    {10, 0xbbfd, 1},
+    {11, 0xbbfc, 1},
+    {12, 0xbbfb, 1},
+    {13, 0xbbf9, 1},
+    {14, 0xbbf8, 1},
+    {15, 0xbbf5, 1},
+    {16, 0xbbf2, 1},
+    {17, 0xbbee, 1},
+    {18, 0xbbe9, 1},
+    {19, 0xbbe3, 1},
+    {20, 0xbbda, 1},
+    {21, 0xbbd0, 1},
+    {22, 0xbbc2, 1},
+    {23, 0xbbb1, 1},
+    {24, 0xbb9a, 1},
+    {25, 0xbb7d, 1},
+    {26, 0xbb58, 1},
+    {27, 0xbb28, 1},
+    {28, 0xbaeb, 1},
+    {29, 0xba9c, 1},
+    {30, 0xba37, 1},
+    {31, 0xb9b5, 1},
+    {32, 0xb90f, 1},
+    {33, 0xb839, 1},
+    {34, 0xb64c, 1},
+    {35, 0xb314, 1},
+    {38, 0xbc00, 1},
+    {39, 0x3c00, 1},
+    {41, 0x0002, 2},
+};
+
+// unary_exp_c512
+static constexpr std::uint32_t kH17Text149[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -2666,7 +2766,7 @@ static constexpr std::uint32_t kH17Text147[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel147[] = {
+static constexpr ConstantRun kH17Kernel149[] = {
     {0, 0xce40, 1},
     {1, 0x4c00, 1},
     {3, 0x7c00, 1},
@@ -2708,7 +2808,7 @@ static constexpr ConstantRun kH17Kernel147[] = {
 };
 
 // unary_exp_c64
-static constexpr std::uint32_t kH17Text148[] = {
+static constexpr std::uint32_t kH17Text150[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -2719,7 +2819,7 @@ static constexpr std::uint32_t kH17Text148[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel148[] = {
+static constexpr ConstantRun kH17Kernel150[] = {
     {0, 0xce40, 1},
     {1, 0x4c00, 1},
     {3, 0x7c00, 1},
@@ -2761,7 +2861,7 @@ static constexpr ConstantRun kH17Kernel148[] = {
 };
 
 // unary_gelu_c512
-static constexpr std::uint32_t kH17Text149[] = {
+static constexpr std::uint32_t kH17Text151[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -2772,7 +2872,7 @@ static constexpr std::uint32_t kH17Text149[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel149[] = {
+static constexpr ConstantRun kH17Kernel151[] = {
     {0, 0xc466, 1},
     {1, 0x7c00, 1},
     {3, 0x7c00, 1},
@@ -2814,7 +2914,7 @@ static constexpr ConstantRun kH17Kernel149[] = {
 };
 
 // unary_gelu_c64
-static constexpr std::uint32_t kH17Text150[] = {
+static constexpr std::uint32_t kH17Text152[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -2825,7 +2925,7 @@ static constexpr std::uint32_t kH17Text150[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel150[] = {
+static constexpr ConstantRun kH17Kernel152[] = {
     {0, 0xc466, 1},
     {1, 0x7c00, 1},
     {3, 0x7c00, 1},
@@ -2867,7 +2967,7 @@ static constexpr ConstantRun kH17Kernel150[] = {
 };
 
 // unary_leaky_relu_c512
-static constexpr std::uint32_t kH17Text151[] = {
+static constexpr std::uint32_t kH17Text153[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -2878,7 +2978,7 @@ static constexpr std::uint32_t kH17Text151[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel151[] = {
+static constexpr ConstantRun kH17Kernel153[] = {
     {0, 0xfc00, 1},
     {1, 0x7c00, 1},
     {2, 0xfc00, 1},
@@ -2890,7 +2990,7 @@ static constexpr ConstantRun kH17Kernel151[] = {
 };
 
 // unary_leaky_relu_c64
-static constexpr std::uint32_t kH17Text152[] = {
+static constexpr std::uint32_t kH17Text154[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -2901,7 +3001,7 @@ static constexpr std::uint32_t kH17Text152[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel152[] = {
+static constexpr ConstantRun kH17Kernel154[] = {
     {0, 0xfc00, 1},
     {1, 0x7c00, 1},
     {2, 0xfc00, 1},
@@ -2913,7 +3013,7 @@ static constexpr ConstantRun kH17Kernel152[] = {
 };
 
 // unary_relu_c512
-static constexpr std::uint32_t kH17Text153[] = {
+static constexpr std::uint32_t kH17Text155[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x003d0000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x00000080, 0x00010001,
     0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001, 0x00000001, 0x00000200, 0x00014000,
@@ -2926,7 +3026,7 @@ static constexpr std::uint32_t kH17Text153[] = {
 };
 
 // unary_relu_c64
-static constexpr std::uint32_t kH17Text154[] = {
+static constexpr std::uint32_t kH17Text156[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x003d0000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x00000080, 0x00010001,
     0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001, 0x00000001, 0x00000040, 0x00014000,
@@ -2939,7 +3039,7 @@ static constexpr std::uint32_t kH17Text154[] = {
 };
 
 // unary_rsqrt_c512
-static constexpr std::uint32_t kH17Text155[] = {
+static constexpr std::uint32_t kH17Text157[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00460000, 0x00000002, 0x04000068, 0x00000000,
     0x00ffd868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0xb3618005, 0x00000001,
@@ -2951,7 +3051,7 @@ static constexpr std::uint32_t kH17Text155[] = {
     0x23009344, 0x00000000, 0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021,
     0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel155[] = {
+static constexpr ConstantRun kH17Kernel157[] = {
     {1, 0x7c00, 2},
     {12, 0x3da8, 1},
     {13, 0x3d55, 1},
@@ -2983,7 +3083,7 @@ static constexpr ConstantRun kH17Kernel155[] = {
 };
 
 // unary_rsqrt_c64
-static constexpr std::uint32_t kH17Text156[] = {
+static constexpr std::uint32_t kH17Text158[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00460000, 0x00000000, 0x04000068, 0x00000000,
     0x00ffd868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0xb3618005, 0x00000001,
@@ -2995,7 +3095,7 @@ static constexpr std::uint32_t kH17Text156[] = {
     0x23009344, 0x00000000, 0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021,
     0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel156[] = {
+static constexpr ConstantRun kH17Kernel158[] = {
     {1, 0x7c00, 2},
     {12, 0x3da8, 1},
     {13, 0x3d55, 1},
@@ -3027,7 +3127,7 @@ static constexpr ConstantRun kH17Kernel156[] = {
 };
 
 // unary_sigmoid_c512
-static constexpr std::uint32_t kH17Text157[] = {
+static constexpr std::uint32_t kH17Text159[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -3038,7 +3138,7 @@ static constexpr std::uint32_t kH17Text157[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel157[] = {
+static constexpr ConstantRun kH17Kernel159[] = {
     {0, 0xc8f8, 1},
     {1, 0x4829, 1},
     {3, 0x3c00, 1},
@@ -3082,7 +3182,7 @@ static constexpr ConstantRun kH17Kernel157[] = {
 };
 
 // unary_sigmoid_c64
-static constexpr std::uint32_t kH17Text158[] = {
+static constexpr std::uint32_t kH17Text160[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -3093,7 +3193,7 @@ static constexpr std::uint32_t kH17Text158[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel158[] = {
+static constexpr ConstantRun kH17Kernel160[] = {
     {0, 0xc8f8, 1},
     {1, 0x4829, 1},
     {3, 0x3c00, 1},
@@ -3137,7 +3237,7 @@ static constexpr ConstantRun kH17Kernel158[] = {
 };
 
 // unary_silu_c512
-static constexpr std::uint32_t kH17Text159[] = {
+static constexpr std::uint32_t kH17Text161[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -3148,7 +3248,7 @@ static constexpr std::uint32_t kH17Text159[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel159[] = {
+static constexpr ConstantRun kH17Kernel161[] = {
     {0, 0xc91a, 1},
     {1, 0x7c00, 1},
     {3, 0x7c00, 1},
@@ -3193,7 +3293,7 @@ static constexpr ConstantRun kH17Kernel159[] = {
 };
 
 // unary_silu_c64
-static constexpr std::uint32_t kH17Text160[] = {
+static constexpr std::uint32_t kH17Text162[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -3204,7 +3304,7 @@ static constexpr std::uint32_t kH17Text160[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel160[] = {
+static constexpr ConstantRun kH17Kernel162[] = {
     {0, 0xc91a, 1},
     {1, 0x7c00, 1},
     {3, 0x7c00, 1},
@@ -3249,7 +3349,7 @@ static constexpr ConstantRun kH17Kernel160[] = {
 };
 
 // unary_sqrt_c512
-static constexpr std::uint32_t kH17Text161[] = {
+static constexpr std::uint32_t kH17Text163[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00ffd868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -3260,7 +3360,7 @@ static constexpr std::uint32_t kH17Text161[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel161[] = {
+static constexpr ConstantRun kH17Kernel163[] = {
     {1, 0x7c00, 1},
     {3, 0x7c00, 1},
     {12, 0x39a8, 1},
@@ -3293,7 +3393,7 @@ static constexpr ConstantRun kH17Kernel161[] = {
 };
 
 // unary_sqrt_c64
-static constexpr std::uint32_t kH17Text162[] = {
+static constexpr std::uint32_t kH17Text164[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00ffd868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -3304,7 +3404,7 @@ static constexpr std::uint32_t kH17Text162[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel162[] = {
+static constexpr ConstantRun kH17Kernel164[] = {
     {1, 0x7c00, 1},
     {3, 0x7c00, 1},
     {12, 0x39a8, 1},
@@ -3337,7 +3437,7 @@ static constexpr ConstantRun kH17Kernel162[] = {
 };
 
 // unary_tanh_c512
-static constexpr std::uint32_t kH17Text163[] = {
+static constexpr std::uint32_t kH17Text165[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000002, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000200, 0x93618005, 0x00000001,
@@ -3348,7 +3448,7 @@ static constexpr std::uint32_t kH17Text163[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel163[] = {
+static constexpr ConstantRun kH17Kernel165[] = {
     {1, 0x4400, 1},
     {3, 0x3c00, 1},
     {5, 0x2ff5, 1},
@@ -3388,7 +3488,7 @@ static constexpr ConstantRun kH17Kernel163[] = {
 };
 
 // unary_tanh_c64
-static constexpr std::uint32_t kH17Text164[] = {
+static constexpr std::uint32_t kH17Text166[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00440000, 0x00000000, 0x04000068, 0x00000000,
     0x00fff868, 0x00000000, 0x00000000, 0x00000000, 0x00050009, 0x00001540, 0x000102c0, 0x00009584,
     0x00000021, 0x00000080, 0x00010001, 0x00000001, 0x00000001, 0x00000040, 0x93618005, 0x00000001,
@@ -3399,7 +3499,7 @@ static constexpr std::uint32_t kH17Text164[] = {
     0x00000000, 0x007f0000, 0x20010701, 0x24009586, 0x00000000, 0x00000000, 0x23009344, 0x00000000,
     0x00000000, 0x23809442, 0x00000000, 0x00000000, 0x22001340, 0x00000021, 0x22001440, 0x01000021,
 };
-static constexpr ConstantRun kH17Kernel164[] = {
+static constexpr ConstantRun kH17Kernel166[] = {
     {1, 0x4400, 1},
     {3, 0x3c00, 1},
     {5, 0x2ff5, 1},
@@ -3586,22 +3686,24 @@ static constexpr OracleTaskTemplate kH17ElementwiseTasks[] = {
     {ElementwiseKind::Unary, 0, {4096, 1, 1}, {4096, 1, 1}, kH17Text144, std::size(kH17Text144), 1, nullptr, 0, 16384, 0x00000010, 0x00000012},
     {ElementwiseKind::Unary, 0, {512, 1, 1}, {512, 1, 1}, kH17Text145, std::size(kH17Text145), 1, nullptr, 0, 16384, 0x00000010, 0x00000002},
     {ElementwiseKind::Unary, 0, {64, 1, 1}, {64, 1, 1}, kH17Text146, std::size(kH17Text146), 1, nullptr, 0, 16384, 0x00000010, 0x00000000},
-    {ElementwiseKind::Unary, 1, {512, 1, 1}, {512, 1, 1}, kH17Text147, std::size(kH17Text147), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel147, std::size(kH17Kernel147), 128},
-    {ElementwiseKind::Unary, 1, {64, 1, 1}, {64, 1, 1}, kH17Text148, std::size(kH17Text148), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel148, std::size(kH17Kernel148), 128},
-    {ElementwiseKind::Unary, 2, {512, 1, 1}, {512, 1, 1}, kH17Text149, std::size(kH17Text149), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel149, std::size(kH17Kernel149), 128},
-    {ElementwiseKind::Unary, 2, {64, 1, 1}, {64, 1, 1}, kH17Text150, std::size(kH17Text150), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel150, std::size(kH17Kernel150), 128},
-    {ElementwiseKind::Unary, 3, {512, 1, 1}, {512, 1, 1}, kH17Text151, std::size(kH17Text151), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel151, std::size(kH17Kernel151), 128},
-    {ElementwiseKind::Unary, 3, {64, 1, 1}, {64, 1, 1}, kH17Text152, std::size(kH17Text152), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel152, std::size(kH17Kernel152), 128},
-    {ElementwiseKind::Unary, 4, {512, 1, 1}, {512, 1, 1}, kH17Text153, std::size(kH17Text153), 1, nullptr, 0, 16384, 0x00000010, 0x00000002},
-    {ElementwiseKind::Unary, 4, {64, 1, 1}, {64, 1, 1}, kH17Text154, std::size(kH17Text154), 1, nullptr, 0, 16384, 0x00000010, 0x00000000},
-    {ElementwiseKind::Unary, 5, {512, 1, 1}, {512, 1, 1}, kH17Text155, std::size(kH17Text155), 1, nullptr, 0, 16384, 0x0000000f, 0x00000002, kH17Kernel155, std::size(kH17Kernel155), 128},
-    {ElementwiseKind::Unary, 5, {64, 1, 1}, {64, 1, 1}, kH17Text156, std::size(kH17Text156), 1, nullptr, 0, 16384, 0x0000000f, 0x00000000, kH17Kernel156, std::size(kH17Kernel156), 128},
-    {ElementwiseKind::Unary, 6, {512, 1, 1}, {512, 1, 1}, kH17Text157, std::size(kH17Text157), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel157, std::size(kH17Kernel157), 128},
-    {ElementwiseKind::Unary, 6, {64, 1, 1}, {64, 1, 1}, kH17Text158, std::size(kH17Text158), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel158, std::size(kH17Kernel158), 128},
-    {ElementwiseKind::Unary, 7, {512, 1, 1}, {512, 1, 1}, kH17Text159, std::size(kH17Text159), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel159, std::size(kH17Kernel159), 128},
-    {ElementwiseKind::Unary, 7, {64, 1, 1}, {64, 1, 1}, kH17Text160, std::size(kH17Text160), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel160, std::size(kH17Kernel160), 128},
-    {ElementwiseKind::Unary, 8, {512, 1, 1}, {512, 1, 1}, kH17Text161, std::size(kH17Text161), 1, nullptr, 0, 16384, 0x0000000f, 0x00000002, kH17Kernel161, std::size(kH17Kernel161), 128},
-    {ElementwiseKind::Unary, 8, {64, 1, 1}, {64, 1, 1}, kH17Text162, std::size(kH17Text162), 1, nullptr, 0, 16384, 0x0000000f, 0x00000000, kH17Kernel162, std::size(kH17Kernel162), 128},
-    {ElementwiseKind::Unary, 9, {512, 1, 1}, {512, 1, 1}, kH17Text163, std::size(kH17Text163), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel163, std::size(kH17Kernel163), 128},
-    {ElementwiseKind::Unary, 9, {64, 1, 1}, {64, 1, 1}, kH17Text164, std::size(kH17Text164), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel164, std::size(kH17Kernel164), 128},
+    {ElementwiseKind::Unary, 12, {512, 1, 1}, {512, 1, 1}, kH17Text147, std::size(kH17Text147), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel147, std::size(kH17Kernel147), 128},
+    {ElementwiseKind::Unary, 12, {64, 1, 1}, {64, 1, 1}, kH17Text148, std::size(kH17Text148), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel148, std::size(kH17Kernel148), 128},
+    {ElementwiseKind::Unary, 1, {512, 1, 1}, {512, 1, 1}, kH17Text149, std::size(kH17Text149), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel149, std::size(kH17Kernel149), 128},
+    {ElementwiseKind::Unary, 1, {64, 1, 1}, {64, 1, 1}, kH17Text150, std::size(kH17Text150), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel150, std::size(kH17Kernel150), 128},
+    {ElementwiseKind::Unary, 2, {512, 1, 1}, {512, 1, 1}, kH17Text151, std::size(kH17Text151), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel151, std::size(kH17Kernel151), 128},
+    {ElementwiseKind::Unary, 2, {64, 1, 1}, {64, 1, 1}, kH17Text152, std::size(kH17Text152), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel152, std::size(kH17Kernel152), 128},
+    {ElementwiseKind::Unary, 3, {512, 1, 1}, {512, 1, 1}, kH17Text153, std::size(kH17Text153), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel153, std::size(kH17Kernel153), 128},
+    {ElementwiseKind::Unary, 3, {64, 1, 1}, {64, 1, 1}, kH17Text154, std::size(kH17Text154), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel154, std::size(kH17Kernel154), 128},
+    {ElementwiseKind::Unary, 4, {512, 1, 1}, {512, 1, 1}, kH17Text155, std::size(kH17Text155), 1, nullptr, 0, 16384, 0x00000010, 0x00000002},
+    {ElementwiseKind::Unary, 4, {64, 1, 1}, {64, 1, 1}, kH17Text156, std::size(kH17Text156), 1, nullptr, 0, 16384, 0x00000010, 0x00000000},
+    {ElementwiseKind::Unary, 5, {512, 1, 1}, {512, 1, 1}, kH17Text157, std::size(kH17Text157), 1, nullptr, 0, 16384, 0x0000000f, 0x00000002, kH17Kernel157, std::size(kH17Kernel157), 128},
+    {ElementwiseKind::Unary, 5, {64, 1, 1}, {64, 1, 1}, kH17Text158, std::size(kH17Text158), 1, nullptr, 0, 16384, 0x0000000f, 0x00000000, kH17Kernel158, std::size(kH17Kernel158), 128},
+    {ElementwiseKind::Unary, 6, {512, 1, 1}, {512, 1, 1}, kH17Text159, std::size(kH17Text159), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel159, std::size(kH17Kernel159), 128},
+    {ElementwiseKind::Unary, 6, {64, 1, 1}, {64, 1, 1}, kH17Text160, std::size(kH17Text160), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel160, std::size(kH17Kernel160), 128},
+    {ElementwiseKind::Unary, 7, {512, 1, 1}, {512, 1, 1}, kH17Text161, std::size(kH17Text161), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel161, std::size(kH17Kernel161), 128},
+    {ElementwiseKind::Unary, 7, {64, 1, 1}, {64, 1, 1}, kH17Text162, std::size(kH17Text162), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel162, std::size(kH17Kernel162), 128},
+    {ElementwiseKind::Unary, 8, {512, 1, 1}, {512, 1, 1}, kH17Text163, std::size(kH17Text163), 1, nullptr, 0, 16384, 0x0000000f, 0x00000002, kH17Kernel163, std::size(kH17Kernel163), 128},
+    {ElementwiseKind::Unary, 8, {64, 1, 1}, {64, 1, 1}, kH17Text164, std::size(kH17Text164), 1, nullptr, 0, 16384, 0x0000000f, 0x00000000, kH17Kernel164, std::size(kH17Kernel164), 128},
+    {ElementwiseKind::Unary, 9, {512, 1, 1}, {512, 1, 1}, kH17Text165, std::size(kH17Text165), 1, nullptr, 0, 16384, 0x00000010, 0x00000002, kH17Kernel165, std::size(kH17Kernel165), 128},
+    {ElementwiseKind::Unary, 9, {64, 1, 1}, {64, 1, 1}, kH17Text166, std::size(kH17Text166), 1, nullptr, 0, 16384, 0x00000010, 0x00000000, kH17Kernel166, std::size(kH17Kernel166), 128},
 };

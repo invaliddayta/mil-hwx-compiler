@@ -469,8 +469,8 @@ def main():
     norm = norm_oracles()
     families = collections.Counter(oracle["family"] for oracle in norm)
     templates = check_norm_templates()
-    assert len(elementwise) == 165, \
-        f"expected 165 decoded elementwise oracles, found {len(elementwise)}"
+    assert len(elementwise) == 167, \
+        f"expected 167 decoded elementwise oracles, found {len(elementwise)}"
     assert len(matvec) == 38, \
         f"expected 38 decoded matvec oracles, found {len(matvec)}"
     assert families == collections.Counter(
