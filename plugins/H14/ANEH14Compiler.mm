@@ -297,15 +297,13 @@ static NSDictionary *binding(ANEGraphValue *value,
 
 static HWXObjectBinding *objectBinding(const ane::h14::TensorLayout &layout,
                                        HWXObjectBindingRole role,
-                                       NSUInteger ordinal) {
+                                       NSString *symbol,
+                                       NSString *shortName) {
     NSArray<NSNumber *> *shape = @[@(layout.nchw[0]), @(layout.nchw[1]),
         @(layout.nchw[2]), @(layout.nchw[3])];
     NSUInteger batchStride = (NSUInteger)(layout.nchw[1] * layout.nchw[4]);
     NSUInteger storageBytes = (NSUInteger)(layout.nchw[0] * batchStride);
-    NSString *name = [NSString stringWithFormat:
-        role == HWXObjectBindingRoleInput ? @"input%lu" : @"output%lu",
-        (unsigned long)ordinal];
-    return [[HWXObjectBinding alloc] initWithSymbol:name shortName:name role:role
+    return [[HWXObjectBinding alloc] initWithSymbol:symbol shortName:shortName role:role
         elementType:ANEElementTypeFP16 shape:shape
         rowStrideBytes:(NSUInteger)layout.nchw[5]
         planeStrideBytes:(NSUInteger)layout.nchw[4]
@@ -362,18 +360,37 @@ static NSData *encodeHWX(const ane::h14::Program &program,
                          HWXObjectArchitecture architecture,
                          NSArray<NSString *> *surfaceNames, NSError **error) {
     std::vector<std::uint8_t> taskStream = program.taskStream;
+    const BOOL namedSurfaces = architecture != HWXObjectArchitectureH14;
+    if (namedSurfaces &&
+        surfaceNames.count != program.inputs.size() + 1) {
+        if (error) *error = [NSError errorWithDomain:@"dev.maderix.H14"
+            code:3 userInfo:@{NSLocalizedDescriptionKey:
+                @"every surface needs a MIL name to be laid out"}];
+        return nil;
+    }
     NSMutableArray<HWXObjectBinding *> *bindings = [NSMutableArray array];
-    for (NSUInteger index = 0; index < program.inputs.size(); ++index)
+    for (NSUInteger index = 0; index < program.inputs.size(); ++index) {
+        NSString *name = namedSurfaces ? surfaceNames[index] :
+            [NSString stringWithFormat:@"input%lu", (unsigned long)index];
         [bindings addObject:objectBinding(program.inputs[index],
-            HWXObjectBindingRoleInput, index)];
+            HWXObjectBindingRoleInput, name, name)];
+    }
+    NSString *outputName = namedSurfaces
+        ? surfaceNames[program.inputs.size()] : @"output0";
+    // Apple's h17/h18 tensor descriptors carry '<name>@output' as the output
+    // symbol; inputs and every shortName keep the bare MIL name.
+    NSString *outputSymbol = namedSurfaces
+        ? [outputName stringByAppendingString:@"@output"] : outputName;
     [bindings addObject:objectBinding(program.output,
-        HWXObjectBindingRoleOutput, 0)];
-    if (architecture != HWXObjectArchitectureH14) {
-        if (surfaceNames.count != bindings.count) {
-            if (error) *error = [NSError errorWithDomain:@"dev.maderix.H14"
-                code:3 userInfo:@{NSLocalizedDescriptionKey:
-                    @"every surface needs a MIL name to be laid out"}];
-            return nil;
+        HWXObjectBindingRoleOutput, outputSymbol, outputName)];
+    if (namedSurfaces) {
+        // The current compiler stamps bit 0 of the stream's leading word on
+        // h17/h18 single-task objects; the decoded templates carry zero.
+        if (taskStream.size() >= sizeof(std::uint32_t)) {
+            std::uint32_t firstWord;
+            std::memcpy(&firstWord, taskStream.data(), sizeof(firstWord));
+            firstWord |= 1u;
+            std::memcpy(taskStream.data(), &firstWord, sizeof(firstWord));
         }
         NSMutableArray<NSNumber *> *order = [NSMutableArray array];
         for (NSUInteger index = 0; index < bindings.count; ++index)

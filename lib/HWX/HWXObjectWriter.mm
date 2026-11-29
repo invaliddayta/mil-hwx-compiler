@@ -248,15 +248,49 @@ static uint32_t appendSymbolName(NSMutableData *strings, NSString *name) {
     return offset;
 }
 static void appendSymbol(NSMutableData *symbols, NSMutableData *strings,
-                         NSString *name, uint8_t section, uint16_t descriptor,
-                         uint64_t value) {
+                         NSString *name, uint8_t type, uint8_t section,
+                         uint16_t descriptor, uint64_t value) {
     struct nlist_64 symbol = {};
     symbol.n_un.n_strx = appendSymbolName(strings, name);
-    symbol.n_type = N_SECT | N_EXT;
+    symbol.n_type = type;
     symbol.n_sect = section;
     symbol.n_desc = descriptor;
     symbol.n_value = value;
     [symbols appendBytes:&symbol length:sizeof(symbol)];
+}
+// Apple's h17/h18 objects append a fixed element-type catalog (t1..t23) and
+// one nested array type per surface after the section symbols. The tensor
+// record encodes the binding's NCHW counts and byte strides as a chain of
+// named stride members: t<R>=ar1;0;<n> bound, then s<batch>n/ar1;0;<c>,
+// s<plane>c/ar1;0;<h>, s<row>h/ar1;0;<w>, s<elem>w:<elementCode>.
+static NSArray<NSString *> *elementTypeCatalog(void) {
+    return @[@"void:t1=1", @"int8:t2=r2;0;127", @"uint8:t3=r1;0;255",
+        @"int16:t4=r1;-32768;32767", @"float16:t5=r1;2;0",
+        @"float:t6=r1;4;0", @"raw10:t7=r1;-512;511", @"lut:t8=",
+        @"uint4:t9=r1;0;15", @"uint6:t10=r1;0;63", @"uint1:t11=r1;0,1",
+        @"uint2:t12=r1;0;3", @"packed10:t13=r1;-512;511",
+        @"y10:t14=r1;-512;511", @"uint16:t15=r1;0;65535",
+        @"e4m3:t16=r1;1;0", @"int32:t17=r1;-2147483648;2147483647",
+        @"uint32:t18=r1;0;4294967295",
+        @"int64:t19=r1;-9223372036854775808;9223372036854775807",
+        @"uint64:t20=r1;0;18446744073709551615",
+        @"raw12:t21=r1;-512;511", @"y12:t22=r1;-512;511",
+        @"int4:t23=r1;-8;7"];
+}
+static NSString *tensorTypeRecord(HWXObjectBinding *binding, NSUInteger root) {
+    NSUInteger n=1,c=1,h=1,w=1;
+    shapeDimensions(binding.shape,&n,&c,&h,&w);
+    return [NSString stringWithFormat:
+        @"%@:t%lu=ar1;0;%lu;%lu=s%lun:ar1;0;%lu;%lu=s%luc:ar1;0;%lu;"
+        @"%lu=s%luh:ar1;0;%lu;%lu=s%luw:%u",
+        binding.shortName,(unsigned long)root,(unsigned long)n,
+        (unsigned long)(root + 1),(unsigned long)binding.batchStrideBytes,
+        (unsigned long)c,(unsigned long)(root + 2),
+        (unsigned long)binding.planeStrideBytes,(unsigned long)h,
+        (unsigned long)(root + 3),(unsigned long)binding.rowStrideBytes,
+        (unsigned long)w,(unsigned long)(root + 4),
+        (unsigned long)elementBytes(binding.elementType),
+        elementCode(binding.elementType)];
 }
 static void buildSymbolTables(NSArray<HWXObjectBinding *> *bindings,
                               NSArray<NSNumber *> *bindingAddresses,
@@ -264,19 +298,32 @@ static void buildSymbolTables(NSArray<HWXObjectBinding *> *bindings,
                               NSArray<NSNumber *> *kernelSymbolOffsets,
                               uint8_t firstBindingSection,
                               uint8_t kernelSection,
+                              HWXObjectArchitecture architecture,
                               NSMutableData **symbolsOut,
                               NSMutableData **stringsOut) {
     NSMutableData *symbols = [NSMutableData data];
     NSMutableData *strings = [NSMutableData dataWithBytes:"\0" length:1];
     for (NSUInteger i = 0; i < bindings.count; ++i)
         appendSymbol(symbols, strings, bindings[i].shortName,
-                     (uint8_t)(firstBindingSection + i), 0,
+                     N_SECT | N_EXT, (uint8_t)(firstBindingSection + i), 0,
                      bindingAddresses[i].unsignedLongLongValue);
     for (NSUInteger i = 0; i < kernelSymbolOffsets.count; ++i) {
         NSUInteger kernelOffset = kernelSymbolOffsets[i].unsignedIntegerValue;
         appendSymbol(symbols, strings,
             [NSString stringWithFormat:@"__kern_0_tile_%lu", (unsigned long)i],
-            kernelSection, i == 0 ? 2 : 0, kernelAddress + kernelOffset);
+            N_SECT | N_EXT, kernelSection, i == 0 ? 2 : 0,
+            kernelAddress + kernelOffset);
+    }
+    if (architecture == HWXObjectArchitectureH17 ||
+        architecture == HWXObjectArchitectureH18) {
+        for (NSString *name in elementTypeCatalog())
+            appendSymbol(symbols, strings, name, 0x80, 0, 0, 0);
+        for (NSUInteger i = 0; i < bindings.count; ++i) {
+            const NSUInteger root = 24 + 5 * i;
+            appendSymbol(symbols, strings,
+                         tensorTypeRecord(bindings[i], root), 0x20, 0,
+                         (uint16_t)(root & 0x1f), 0);
+        }
     }
     *symbolsOut = symbols;
     *stringsOut = strings;
@@ -628,8 +675,11 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
         sectionRecord("__const","__TEXT",textConstVM,
             textConstants ? constantRegion.length : 0x4000,textConstFile,6,0x26)};
     // Apple's H13 objects keep __TEXT flags at zero even when a __DATA/__bss
-    // scratch segment is present; H16G sets bit 2.
-    uint32_t textSegmentFlags = (hasScratch && !textConstants) ? 4 : 0;
+    // scratch segment is present; H16G sets bit 2 with scratch, and the
+    // current compiler sets bit 2 on every h17/h18 object.
+    uint32_t textSegmentFlags = (hasScratch && !textConstants) ||
+        architecture == HWXObjectArchitectureH17 ||
+        architecture == HWXObjectArchitectureH18 ? 4 : 0;
     [commands addObject:segmentRecord("__TEXT",textVM,textSegmentSize,
         textFileOffset,textSegmentSize,5,5,textSegmentFlags,textSecs,2)];
     if (hasKernel) {
@@ -671,7 +721,7 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
         bindings.count + 2);
     buildSymbolTables(bindings, bindingVMs, kernelVM,
                       kernelOffsets.array, firstBindingSection, kernelSection,
-                      &symbols, &strings);
+                      architecture, &symbols, &strings);
     NSUInteger commandBytes=sizeof(struct symtab_command);
     for(NSData *c in commands)commandBytes+=c.length;
     NSUInteger commandEnd = sizeof(struct mach_header_64) + commandBytes;
@@ -682,7 +732,8 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
     [commands addObject:symbolTableCommand(symbolOffset,
         (uint32_t)(symbols.length / sizeof(struct nlist_64)), stringOffset,
         (uint32_t)strings.length)];
-    textSecs[0].reloff = relocationOffset;
+    textSecs[0].reloff = kernelRelocationOffsets.count
+        ? relocationOffset : 0;
     textSecs[0].nreloc = (uint32_t)kernelRelocationOffsets.count;
     NSUInteger textCommandIndex = 1 + (hasScratch ? 1 : 0) + bindings.count;
     commands[textCommandIndex] = segmentRecord("__TEXT",textVM,textSegmentSize,
