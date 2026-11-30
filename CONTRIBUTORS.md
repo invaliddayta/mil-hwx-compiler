@@ -2,6 +2,7 @@
 
 <!-- BEGIN GENERATED CONTRIBUTORS (contributors.yml; do not hand-edit) -->
 
+- [@emirb](https://github.com/emirb)
 - [@invaliddayta](https://github.com/invaliddayta)
 - [@maderix](https://github.com/maderix)
 
