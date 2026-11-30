@@ -7,6 +7,7 @@
 #import "ANEH16GLegalizePass.h"
 #import "ANEHWXArtifact.h"
 #import "ANENormalizePass.h"
+#import "ANEPromoteThroughCastPass.h"
 #import "ANEOperationGraph.h"
 #import "ANETaskScheduler.h"
 #import "H16GProgramEncoder.h"
@@ -49,6 +50,8 @@ static ANESourceRange syntheticRange(void) {
     if (!graph ||
         ![ANENormalizePass runOnGraph:graph diagnostics:diagnostics] ||
         ![ANEDecomposePass runOnGraph:graph diagnostics:diagnostics] ||
+        ![ANEPromoteThroughCastPass runOnGraph:graph
+                                     diagnostics:diagnostics] ||
         ![ANEFusionPass runOnGraph:graph target:target diagnostics:diagnostics] ||
         ![ANEH16GLegalizePass runOnGraph:graph target:target
                               diagnostics:diagnostics] ||
@@ -74,8 +77,8 @@ static ANESourceRange syntheticRange(void) {
     return [[ANEExecutableBundle alloc] initWithTarget:targetName
         artifacts:artifacts dispatchPlan:dispatchPlan passTrace:@[
             @"mil.import-operation-graph", @"ane.normalize", @"ane.decompose",
-            @"ane.fuse", @"h16g.legalize", @"h16g.plan", @"h16g.encode",
-            @"h16g.write-object",
+            @"ane.promote-through-cast", @"ane.fuse", @"h16g.legalize",
+            @"h16g.plan", @"h16g.encode", @"h16g.write-object",
         ] compositionTrace:compositionTrace];
 }
 @end
