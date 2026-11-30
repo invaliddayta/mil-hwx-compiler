@@ -8,11 +8,13 @@
 #import "HWXObjectWriter.h"
 #include "H13Program.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <unistd.h>
 static BOOL reject(ANEDiagnosticEngine *diagnostics, NSString *message,
                    ANEGraphOperation *operation = nil,
                    NSString *code = @"h13.unsupported-program") {
@@ -4087,9 +4089,23 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     }
 
     NSMutableArray<NSDictionary *> *programRecords = [NSMutableArray array];
-    NSMutableArray<NSData *> *payloads = [NSMutableArray array];
+    NSMutableArray *payloads = [NSMutableArray array];
     std::vector<ane::h13::Program> chainPrograms;
     NSMutableArray<NSNumber *> *dispatchPlan = [NSMutableArray array];
+    // Non-chain compiles stream: each program record is appended to
+    // recordStream as a JSON fragment and each payload is either shared with
+    // the previous slice (byte-identical) or written into a private staging
+    // directory and renamed at the end, so a 64-lane split over a large
+    // tensor never holds hundreds of thousands of records or .hwx payloads
+    // at once.
+    const BOOL streamPrograms = !chainSchedule;
+    NSUInteger streamedProgramCount = 0;
+    NSDictionary *firstStreamedRecord = nil;
+    NSMutableData *recordStream = [NSMutableData data];
+    NSMutableArray<NSDictionary *> *streamedSlices = nil;
+    NSMutableArray<NSString *> *programFiles = [NSMutableArray array];
+    NSData *lastDistinctPayload = nil;
+    NSString *staging = nil;
     NSMutableArray<NSDictionary *> *taskRecords = nil;
     NSDictionary *scratch = nil;
     NSMutableDictionary<NSString *, NSDictionary *> *tensors =
@@ -4251,6 +4267,14 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 NSUInteger elements = 0;
                 if (tensorElementCount(operation.results[0], &elements)) {
                     sliceCount = (elements - 1) / 64 + 1;
+                    // The split materializes one program record per 64
+                    // elements; refuse a count no package consumer could
+                    // schedule instead of growing without bound.
+                    if (sliceCount > 1048576)
+                        return reject(diagnostics, [NSString stringWithFormat:
+                            @"H13 64-lane elementwise split would emit %lu programs, over the 1048576 program bound",
+                            (unsigned long)sliceCount],
+                            operation, @"h13.program-count-overflow");
                     inputPhysicalElements = outputPhysicalElements = 64;
                 }
             } else if (matmul) {
@@ -4307,6 +4331,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             }
 
             for (NSUInteger sliceIndex = 0; sliceIndex < sliceCount; ++sliceIndex) {
+              @autoreleasepool {
                 NSUInteger inputOffset = 0, outputOffset = 0;
                 if (matmul && !batched) {
                     NSUInteger reduction = 0, rows = 0, geometryColumns = 0;
@@ -4424,7 +4449,8 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     addSlice(outputRecord, operation.results[0], outputOffset,
                              outputSliceElements, outputPhysicalElements);
                 if (intermediateOutput) outputRecord[@"role"] = @"intermediate";
-                NSUInteger programIndex = programRecords.count;
+                NSUInteger programIndex = streamPrograms
+                    ? streamedProgramCount : programRecords.count;
                 NSData *payload = nil;
                 if (hwx) {
                     payload = encodeHWX(program, anec, error);
@@ -4470,11 +4496,77 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     @"constantBytes": @(program.constants.size()),
                     @"scratchBytes": @(program.scratchAllocationBytes),
                 };
-                [programRecords addObject:record];
                 [dispatchPlan addObject:@(programIndex)];
-                [payloads addObject:payload];
-                if (chainSchedule)
-                    chainPrograms.push_back(std::move(program));
+                if (streamPrograms) {
+                    [programFiles addObject:file];
+                    if (lastDistinctPayload &&
+                        [lastDistinctPayload isEqualToData:payload]) {
+                        // The 64-lane split emits one program per 64 elements
+                        // and the slice programs of an op are byte-identical
+                        // (the encoders are pure functions of the operation;
+                        // the element offsets live in the manifest slice
+                        // records). Share the previous staging reference and
+                        // let the writer hardlink it.
+                        [payloads addObject:payloads.lastObject];
+                    } else {
+                        if (!staging) {
+                            staging = [NSTemporaryDirectory()
+                                stringByAppendingPathComponent:
+                                    [NSString stringWithFormat:@"mil-hwxc-%d",
+                                        (int)getpid()]];
+                            if (![NSFileManager.defaultManager
+                                    createDirectoryAtPath:staging
+                                    withIntermediateDirectories:YES
+                                    attributes:nil error:error])
+                                return NO;
+                        }
+                        NSURL *staged = [NSURL
+                            fileURLWithPath:[staging
+                                stringByAppendingPathComponent:file]];
+                        if (![payload writeToURL:staged
+                                options:NSDataWritingAtomic error:error])
+                            return NO;
+                        [payloads addObject:staged];
+                        lastDistinctPayload = payload;
+                    }
+                    NSData *fragment = [NSJSONSerialization
+                        dataWithJSONObject:record options:0 error:error];
+                    if (!fragment) return NO;
+                    if (streamedProgramCount)
+                        [recordStream appendBytes:"," length:1];
+                    [recordStream appendData:fragment];
+                    if (!streamedProgramCount) firstStreamedRecord = record;
+                    if (intermediateStorageNames.count) {
+                        if (!streamedSlices)
+                            streamedSlices = [NSMutableArray array];
+                        NSMutableDictionary *mini =
+                            [NSMutableDictionary dictionary];
+                        for (NSString *direction in @[@"outputs", @"inputs"]) {
+                            NSMutableArray *items = [NSMutableArray array];
+                            for (NSDictionary *item in record[direction]) {
+                                NSMutableDictionary *entry =
+                                    [NSMutableDictionary dictionary];
+                                for (NSString *key in
+                                     @[@"name", @"slice", @"logicalBytes",
+                                       @"dtype"])
+                                    if (item[key]) entry[key] = item[key];
+                                [items addObject:entry];
+                            }
+                            mini[direction] = items;
+                        }
+                        [streamedSlices addObject:mini];
+                    }
+                    ++streamedProgramCount;
+                } else {
+                    [programRecords addObject:record];
+                    NSData *identical = payloads.lastObject;
+                    if (identical && [identical isEqualToData:payload])
+                        payload = identical;
+                    [payloads addObject:payload];
+                    if (chainSchedule)
+                        chainPrograms.push_back(std::move(program));
+                }
+              }
             }
         }
         if (chainSchedule) {
@@ -4591,7 +4683,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     for (NSString *name in intermediateStorageNames) {
         NSMutableArray<NSArray<NSNumber *> *> *produced = [NSMutableArray array];
         NSMutableArray<NSArray<NSNumber *> *> *consumed = [NSMutableArray array];
-        for (NSDictionary *record in programRecords) {
+        NSArray<NSDictionary *> *scanRecords =
+            streamPrograms ? (streamedSlices ?: @[]) : programRecords;
+        for (NSDictionary *record in scanRecords) {
             for (NSString *direction in @[@"outputs", @"inputs"]) {
                 for (NSDictionary *item in record[direction]) {
                     if (![item[@"name"] isEqualToString:name]) continue;
@@ -4700,18 +4794,35 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     NSMutableDictionary *manifest = [@{
         @"schema": @"mil-hwxc.h13-anec-package.v2",
         @"target": @"H13", @"artifactFormat": format,
-        @"programs": programRecords, @"dispatchPlan": dispatchPlan,
+        @"dispatchPlan": dispatchPlan,
         @"intermediates": intermediateNames, @"tensors": tensors,
         @"physicalOutputs": physicalOutputs, @"logicalResults": logicalResults,
     } mutableCopy];
+    if (!streamPrograms) manifest[@"programs"] = programRecords;
     if (chainSchedule)
         [manifest addEntriesFromDictionary:@{@"schedule": @"chain",
             @"tasks": taskRecords, @"scratch": scratch}];
-    if (programRecords.count == 1)
-        [manifest addEntriesFromDictionary:programRecords[0]];
-    NSData *metadata = [NSJSONSerialization dataWithJSONObject:manifest
+    NSUInteger totalPrograms =
+        streamPrograms ? streamedProgramCount : programRecords.count;
+    if (totalPrograms == 1)
+        [manifest addEntriesFromDictionary:
+            streamPrograms ? firstStreamedRecord : programRecords[0]];
+    NSData *rest = [NSJSONSerialization dataWithJSONObject:manifest
         options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:error];
-    if (!metadata) return NO;
+    if (!rest) return NO;
+    NSData *metadata = rest;
+    if (streamPrograms) {
+        // Splice the streamed program fragments in as the "programs" array;
+        // the rest of the manifest is a small JSON object.
+        NSMutableData *joined = [NSMutableData
+            dataWithCapacity:rest.length + recordStream.length + 32];
+        [joined appendBytes:"{\"programs\":[" length:13];
+        [joined appendData:recordStream];
+        [joined appendBytes:"]," length:2];
+        [joined appendBytes:(const char *)rest.bytes + 1
+                     length:rest.length - 1];
+        metadata = joined;
+    }
     NSFileManager *manager = NSFileManager.defaultManager;
     if ([manager fileExistsAtPath:directory.path]) {
         NSArray *existing = [manager contentsOfDirectoryAtPath:directory.path error:error];
@@ -4724,11 +4835,44 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         }
     } else if (![manager createDirectoryAtURL:directory withIntermediateDirectories:YES
         attributes:nil error:error]) return NO;
-    for (NSUInteger index = 0; index < payloads.count; ++index)
-        if (![payloads[index] writeToURL:
-                [directory URLByAppendingPathComponent:programRecords[index][@"file"]]
+    // Deduped slice payloads share one reference; hardlink each repeated
+    // file to the previous write. Streamed compiles already wrote each
+    // distinct payload into the staging directory, so those are moved into
+    // place instead of re-serialized.
+    id lastWrittenRef = nil;
+    NSURL *lastWrittenURL = nil;
+    for (NSUInteger index = 0; index < payloads.count; ++index) {
+        id ref = payloads[index];
+        NSString *name = streamPrograms
+            ? programFiles[index] : programRecords[index][@"file"];
+        NSURL *url = [directory URLByAppendingPathComponent:name];
+        if (lastWrittenRef && ref == lastWrittenRef) {
+            if (link(lastWrittenURL.path.UTF8String,
+                     url.path.UTF8String) == 0) {
+                lastWrittenRef = ref;
+                lastWrittenURL = url;
+                continue;
+            }
+            // Filesystems cap a file's link count (EMLINK at 65000 on ext4)
+            // and some do not support hardlinks at all; fall back to a real
+            // copy of the already-placed bytes for those slices.
+            NSData *placed = [NSData dataWithContentsOfURL:lastWrittenURL
+                options:0 error:error];
+            if (!placed ||
+                ![placed writeToURL:url
+                        options:NSDataWritingAtomic error:error])
+                return NO;
+        } else if ([ref isKindOfClass:NSURL.class]) {
+            if (![manager moveItemAtURL:ref toURL:url error:error])
+                return NO;
+        } else if (![ref writeToURL:url
                 options:NSDataWritingAtomic error:error])
             return NO;
+        lastWrittenRef = ref;
+        lastWrittenURL = url;
+    }
+    if (staging)
+        [manager removeItemAtPath:staging error:nil];
     return [metadata writeToURL:[directory URLByAppendingPathComponent:@"manifest.json"]
         options:NSDataWritingAtomic error:error];
 }
