@@ -72,4 +72,13 @@ static constexpr OracleUnaryTask kEncoderUnaryTasks[] = {
     {UnaryOperation::Silu, {1, 375, 4096}, kEncoderUnaryTask0, std::size(kEncoderUnaryTask0), 628, 1, 640, 128, 0},  // unary_silu_1x375x4096
     {UnaryOperation::Silu, {1, 1024, 375}, kEncoderUnaryTask1, std::size(kEncoderUnaryTask1), 628, 1, 640, 128, 0},  // unary_silu_1x1024x375
     {UnaryOperation::Sigmoid, {1, 1024, 375}, kEncoderUnaryTask2, std::size(kEncoderUnaryTask2), 628, 1, 640, 128, 0},  // unary_sigmoid_1x1024x375
+    // Derived gelu rows (OPEN-ane-encgeo / NE-03): the encoder-surface unary
+    // spell is op-invariant — the silu and sigmoid captures at {1,1024,375}
+    // carry byte-identical task words, and the c64/c512 LUT unaries share one
+    // spell across gelu/silu/sigmoid/tanh (the op lives in the synthesized
+    // constant section, kGeluKERNWords here). These rows reuse the captured
+    // word arrays; mint unary_gelu at the encoder surfaces to replace them
+    // with a capture row.
+    {UnaryOperation::Gelu, {1, 1024, 375}, kEncoderUnaryTask1, std::size(kEncoderUnaryTask1), 628, 1, 640, 128, 0},  // derived: unary_gelu_1x1024x375
+    {UnaryOperation::Gelu, {1, 375, 4096}, kEncoderUnaryTask0, std::size(kEncoderUnaryTask0), 628, 1, 640, 128, 0},  // derived: unary_gelu_1x375x4096
 };
