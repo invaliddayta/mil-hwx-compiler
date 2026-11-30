@@ -2,17 +2,17 @@
   "case": "unary_elu_c64",
   "compiler": {
     "command": [
-      "/tmp/h13-oracle/bin/ane-compile-hwx",
+      "/Users/joshuawarren/scratch/w94-ne04/bin/ane-compile-hwx",
       "CAPTURE_DIR",
       "OUTPUT_DIR",
       "h18"
     ],
     "decoder_sha256": "789f5df961cd62d19199539718cbf7b4c4ff6fed93b761358eb4d050f320fb11",
-    "driver_sha256": "0c9e815402c8e17d1711ad52d2361ee06616fc813537c5c639fa1ae24d16de95",
+    "driver_sha256": "f59ce1faf3a1c4cd818d4676b07a8eb5c3b182ac9a8b8d8b18af8f6be9a30425",
     "host": "MacStudio.local",
     "platform": "macOS-26.6.2-arm64-arm-64bit",
-    "tool": "/tmp/h13-oracle/bin/ane-compile-hwx",
-    "tool_sha256": "2060776c98e385d091ca244a2083be25919ed0c340ba1c8c89840208473b05d5"
+    "tool": "/Users/joshuawarren/scratch/w94-ne04/bin/ane-compile-hwx",
+    "tool_sha256": "6a3b017924ad920a4c0b77ed43d06ddd41883fff9d7775f1e14bb98e415db871"
   },
   "constant_section": {
     "chunk_bytes": 2048,
@@ -78,7 +78,7 @@
   "error": null,
   "family": "unary",
   "hwx_bytes": 65536,
-  "hwx_sha256": "d9c5492dc71101286bf282e014b376417a8b4ee2d9c160a232c5c03d234a5375",
+  "hwx_sha256": "eea6f62bafe638889c72a3b79b95374e8e308a4684f26ac378b50f672dae9759",
   "kernel_section": {
     "chunk_bytes": 2048,
     "chunk_count": 1,
@@ -417,7 +417,7 @@
     }
   ],
   "schema_version": 1,
-  "source_commit": "1f38292010fe480004517c2a6f51e0f80e2869a9",
+  "source_commit": "60df441442f9a6575098c1ecd84fda4a6953ba63",
   "target": "h18",
   "task_decode_errors": 0,
   "task_descriptors": [

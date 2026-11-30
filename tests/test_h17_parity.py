@@ -94,6 +94,7 @@ def check_refusals(root, name_cases):
         "binary_add_1x65x1x1": mint_oracles.binary_runtime(
             "add", (1, 65, 1, 1))["mil"],
         "unary_sigmoid_c128": unary("sigmoid", 128),
+        "unary_elu_c128": mint_oracles.unary("elu", 128)["mil"],
         "binary_mul_c64_scalar_quarter": scalar("mul", 64, "0x1p-2"),
         "binary_pow_1x64x1x1": mint_oracles.binary_runtime(
             "pow", (1, 64, 1, 1))["mil"],
@@ -135,8 +136,9 @@ def name_oracles():
 
 def main():
     oracles = selected_oracles(PREFIX)
-    assert len(oracles) == 169, \
-        f"expected 169 decoded {TARGET} elementwise oracles, found {len(oracles)}"
+    expected = {"H17": 169, "H18": 169}[TARGET]
+    assert len(oracles) == expected, \
+        f"expected {expected} decoded {TARGET} elementwise oracles, found {len(oracles)}"
     families = {oracle["family"] for oracle in oracles}
     with tempfile.TemporaryDirectory(prefix=f"{PREFIX}-parity-") as directory:
         root = Path(directory)
