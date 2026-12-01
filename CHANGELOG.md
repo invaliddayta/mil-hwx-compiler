@@ -2,6 +2,11 @@
 
 One entry per day the compiler changes. Newest first. Releases are tagged on GitHub.
 
+## 2026-12-01
+
+- Extend the H18G (T8152) target from the single proven 256 matvec to tiled matmul and bias-free linear: any fp16 x whose last dimension is 256 lowers with a constant rank-2 weight whose other dimension tiles by 256, and the package emits one device-proven 256-matvec ANEP program per (row, column tile) pair. transpose_y=true and linear's [columns, reduction] weight layout transpose per tile on the host. A biased linear refuses with a named error (the bias needs the separate add program); reductions other than 256 and non-256-tiled columns still refuse at h18g.unsupported-program.
+- Device-verified on T8152 (e0 + e1, Linux ane_h18 driver): all 8 emitted packs for a 2x512 matmul and a 2x512 linear run ret=0 and match the CPU reference's output-buffer digests exactly. The engine's fp32-to-fp16 output conversion rounds exact midpoints away from zero (RNA), not to even: reference sums that land on an fp16 tie come out one ulp in the away direction, so a ties-to-even reference mismatches on tie positions only (16-28 of 256 here). Compare device output against an RNA reference, or treat ties as a 1-ulp tolerance.
+
 ## 2026-11-25
 
 - Add the H18G (T8152) target. It emits an ANEP pack for one fp16 256-wide constant matvec and pins the full pack SHA-256 in the parity test.

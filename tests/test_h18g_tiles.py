@@ -1,0 +1,184 @@
+"""H18G tiled matmul and linear: every (row, 256-column tile) pair emits one
+ANEP pack that shares the device-proven 256 matvec layout. The test untiles
+each pack's coefficient region back to the weight slab and the input surface
+back to the row vector, checks the manifest's row/tile mapping, and covers the
+refusals (reduction other than 256, biased linear, non-256-tiled columns)."""
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+W = 256
+SURFACE = 0x4000
+
+
+def mil_matmul(x_shape, w_shape, y_shape, transpose_y="f"):
+    return f"""program(1.3)
+[buildInfo = dict<string, string>({{}})]
+{{
+  func main<ios18>(tensor<fp16, {x_shape}> x) {{
+    bool f = const()[name = string("f"), val = bool(false)];
+    bool t = const()[name = string("t"), val = bool(true)];
+    tensor<fp16, {w_shape}> w = const()[name = string("w"), val = tensor<fp16, {w_shape}>(BLOBFILE(path = string("@model_path/weights.bin"), offset = uint64(64)))];
+    tensor<fp16, {y_shape}> y = matmul(transpose_x = f, transpose_y = {transpose_y}, x = x, y = w)[name = string("y")];
+  }} -> (y);
+}}
+"""
+
+
+def mil_linear(x_shape, w_shape, y_shape, bias=False):
+    bias_op = f"""tensor<fp16, [{w_shape.split(', ')[0][1:]}]> b = const()[name = string("b"), val = tensor<fp16, [{w_shape.split(', ')[0][1:]}]>(BLOBFILE(path = string("@model_path/bias.bin"), offset = uint64(64)))];
+    """ if bias else ""
+    bias_arg = "bias = b, " if bias else ""
+    return f"""program(1.3)
+[buildInfo = dict<string, string>({{}})]
+{{
+  func main<ios18>(tensor<fp16, {x_shape}> x) {{
+    {bias_op}tensor<fp16, {w_shape}> w = const()[name = string("w"), val = tensor<fp16, {w_shape}>(BLOBFILE(path = string("@model_path/weights.bin"), offset = uint64(64)))];
+    tensor<fp16, {y_shape}> y = linear({bias_arg}weight = w, x = x)[name = string("y")];
+  }} -> (y);
+}}
+"""
+
+
+def blob(payload):
+    header = bytearray(128)
+    struct.pack_into("<II", header, 0, 1, 2)
+    struct.pack_into("<IIQQ", header, 64, 0xDEADBEEF, 1, len(payload), 128)
+    return header + payload
+
+
+def write_weights(root, rows, cols, name="weights.bin"):
+    weights = struct.pack(f"<{rows * cols}e", *(
+        ((7 * r + 3 * c + 5) % 61 - 30) / 64
+        for r in range(rows) for c in range(cols)))
+    (root / name).write_bytes(blob(weights))
+    return weights
+
+
+def compile_h18g(compiler, root, out, input_path=None):
+    args = [compiler, "--target", "H18G", "--mil", root / "model.mil",
+            "--model-root", root, "--output", root / out]
+    if input_path is not None:
+        args += ["--input", input_path]
+    return subprocess.run(args, capture_output=True, text=True, check=False)
+
+
+def sections(pack):
+    _, _, nsec, nio = struct.unpack_from("<IIII", pack, 0)
+    assert (nsec, nio) == (6, 2)
+    return {sid: (sz, off) for sid, sz, off in (
+        struct.unpack_from("<I4xQQ", pack, 0x20 + i * 0x20) for i in range(nsec))}
+
+
+def until_weights(pack):
+    """Invert the encoder's column-tile weight packing into [256,256] fp16 words."""
+    size, offset = sections(pack)[2]
+    coeff = pack[offset + SURFACE:offset + size]
+    assert len(coeff) == W * W * 2
+    slab = [0] * (W * W)
+    pos = 0
+    for n0 in range(0, W, 16):
+        for k in range(W):
+            for t in range(16):
+                slab[k * W + n0 + t] = struct.unpack_from("<H", coeff, pos)[0]
+                pos += 2
+    return slab
+
+
+def input_surface(pack):
+    offset = struct.unpack_from("<I", pack, 0x20 + 7 * 0x20 + 16)[0]
+    return struct.unpack_from("<256e", pack, offset)
+
+
+def main():
+    compiler = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        x = [((29 * i + 13) % 251 - 125) / 128 for i in range(2 * W)]
+        (root / "x.fp16").write_bytes(struct.pack("<512e", *x))
+
+        # matmul [2,256] x [256,512] -> 2 rows x 2 column tiles = 4 programs.
+        weights = write_weights(root, W, 2 * W)
+        (root / "model.mil").write_text(
+            mil_matmul("[2, 256]", "[256, 512]", "[2, 512]"))
+        result = compile_h18g(compiler, root, "out-mm", root / "x.fp16")
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((root / "out-mm" / "manifest.json").read_bytes())
+        assert manifest["rows"] == 2 and manifest["columnTiles"] == 2
+        assert len(manifest["programs"]) == 4
+        source = struct.unpack("<131072H", blob(weights)[128:])
+        for i, program in enumerate(manifest["programs"]):
+            row, tile = i // 2, i % 2
+            assert program["row"] == row and program["columnTile"] == tile
+            assert program["inputByteOffset"] == row * 512
+            assert program["outputColumns"] == [tile * W, (tile + 1) * W]
+            assert program["taskDescriptors"] == 2
+            pack = (root / "out-mm" / program["file"]).read_bytes()
+            assert program["bytes"] == len(pack)
+            got_row = input_surface(pack)
+            want_row = struct.unpack("<256e", (root / "x.fp16").read_bytes()[row * 512:(row + 1) * 512])
+            assert got_row == want_row, (i, got_row[:4], want_row[:4])
+            slab = until_weights(pack)
+            want = [source[k * 2 * W + tile * W + n]
+                    for k in range(W) for n in range(W)]
+            assert slab == want, (i, "slab mismatch")
+        print("matmul [2,256]x[256,512]: 4 packs, rows/tiles/input/coefficients verified")
+
+        # linear [1,4,256] x weight [512,256] -> 4 rows x 2 tiles = 8 programs;
+        # the [out,in] weight transposes per tile into the proven slab layout.
+        write_weights(root, 2 * W, W)
+        (root / "x4.fp16").write_bytes(struct.pack("<1024e",
+            *(((19 * i + 31) % 509 - 254) / 256 for i in range(4 * W))))
+        (root / "model.mil").write_text(
+            mil_linear("[1, 4, 256]", "[512, 256]", "[1, 4, 512]"))
+        result = compile_h18g(compiler, root, "out-lin", root / "x4.fp16")
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((root / "out-lin" / "manifest.json").read_bytes())
+        assert len(manifest["programs"]) == 8
+        source = struct.unpack("<131072H", (root / "weights.bin").read_bytes()[128:])
+        for i, program in enumerate(manifest["programs"]):
+            row, tile = i // 2, i % 2
+            pack = (root / "out-lin" / program["file"]).read_bytes()
+            slab = until_weights(pack)
+            want = [source[(tile * W + n) * W + k]
+                    for k in range(W) for n in range(W)]
+            assert slab == want, (i, "linear slab mismatch")
+        print("linear [1,4,256]x[512,256]: 8 packs, transposed slabs verified")
+
+        # matmul transpose_y=true with w[256,256] == linear with the same
+        # weight: identical pack bytes prove the layouts agree.
+        (root / "model.mil").write_text(
+            mil_matmul("[1, 256]", "[256, 256]", "[1, 256]", transpose_y="t"))
+        (root / "x1.fp16").write_bytes(struct.pack("<256e", *x[:W]))
+        result = compile_h18g(compiler, root, "out-ty", root / "x1.fp16")
+        assert result.returncode == 0, result.stderr
+        (root / "model.mil").write_text(
+            mil_linear("[1, 256]", "[256, 256]", "[1, 256]"))
+        result = compile_h18g(compiler, root, "out-l1", root / "x1.fp16")
+        assert result.returncode == 0, result.stderr
+        assert (root / "out-ty" / "program-0.anep").read_bytes() == \
+               (root / "out-l1" / "program-0.anep").read_bytes()
+        print("matmul(transpose_y) == linear: identical pack")
+
+        # Refusals.
+        (root / "model.mil").write_text(
+            mil_matmul("[1, 512]", "[512, 256]", "[1, 256]"))
+        result = compile_h18g(compiler, root, "out-r1", root / "x1.fp16")
+        assert result.returncode != 0 and "h18g.unsupported-program" in result.stderr
+        (root / "model.mil").write_text(
+            mil_linear("[1, 256]", "[256, 256]", "[1, 256]", bias=True))
+        result = compile_h18g(compiler, root, "out-r2", root / "x1.fp16")
+        assert result.returncode != 0 and "h18g.linear-bias-unsupported" in result.stderr
+        write_weights(root, W, 384)
+        (root / "model.mil").write_text(
+            mil_matmul("[1, 256]", "[256, 384]", "[1, 384]"))
+        result = compile_h18g(compiler, root, "out-r3", root / "x1.fp16")
+        assert result.returncode != 0 and "h18g.unsupported-program" in result.stderr
+        print("refusals: reduction!=256, biased linear, non-256-tiled columns")
+
+
+if __name__ == "__main__":
+    main()

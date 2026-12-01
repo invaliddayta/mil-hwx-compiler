@@ -53,7 +53,7 @@ def main():
             "bufs": 0x30000000, "text": 0x30008000, "text_const": 0x280,
             "kern": 0x30010000, "kern_slot": 1,
         }
-        (root / "model.mil").write_text(MIL.replace("transpose_y = f", "transpose_y = true"))
+        (root / "model.mil").write_text(MIL.replace("transpose_x = f", "transpose_x = true"))
         result = subprocess.run(args, capture_output=True, text=True, check=False)
         assert result.returncode != 0 and "h18g.unsupported-program" in result.stderr, result.stderr
         check_input_emission(compiler, root, image)
@@ -76,7 +76,7 @@ def input_surface_offset(pack):
 
 
 def check_input_emission(compiler, root, image):
-    # main() left model.mil in the transpose_y refusal form; restore it.
+    # main() left model.mil in the transpose_x refusal form; restore it.
     (root / "model.mil").write_text(MIL)
     # The --input fp16 vector is embedded verbatim at the input surface.
     offset = input_surface_offset(image)

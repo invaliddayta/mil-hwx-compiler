@@ -892,37 +892,113 @@ static BOOL writePackage(NSURL *directory, NSString *target, NSDictionary *manif
                         options:NSDataWritingAtomic error:error];
 }
 
+/// H18G lowers one matmul or bias-free linear whose reduction is the proven 256
+/// and whose columns tile by 256. Each (row, column tile) pair emits one ANEP
+/// pack that is byte-for-byte the device-proven 256 matvec program, so a [M,256]
+/// x [256,256*T] compile produces M*T identical-layout programs that the driver
+/// runs independently; their 256-wide outputs concatenate into the full result.
 static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *> *operations,
                        NSData *input, NSURL *modelRoot, NSURL *directory,
                        ANEDiagnosticEngine *diagnostics, NSError **error) {
     using namespace ane::h18g;
+    constexpr NSUInteger maxPrograms = 64;
     ANEGraphOperation *op = operations[0];
     ANEGraphValue *x = op.operands[@"x"].value;
-    ANEGraphValue *weights = op.operands[@"y"].value;
-    if (operations.count != 1 || ![op.operationName isEqualToString:@"matmul"] ||
-        op.arguments.count != 4 || function.inputs.count != 1 || x != function.inputs[0] ||
-        !constantValue(weights) || !tensor(weights, @[@(width), @(width)]) ||
-        !tensor(x, @[@1, @(width)]) || !tensor(op.results[0], @[@1, @(width)]) ||
-        !boolean(op.arguments[@"transpose_x"], NO) || !boolean(op.arguments[@"transpose_y"], NO))
-        return reject(diagnostics, @"H18G requires one fp16 [1,256] x [256,256] constant matmul without transposes",
+    const BOOL linear = [op.operationName isEqualToString:@"linear"];
+    ANEGraphValue *weights = linear ? op.operands[@"weight"].value : op.operands[@"y"].value;
+    if (operations.count != 1 || (!linear && ![op.operationName isEqualToString:@"matmul"]) ||
+        function.inputs.count != 1 || x != function.inputs[0])
+        return reject(diagnostics, @"H18G lowers one fp16 matmul or bias-free linear whose reduction is 256 and whose columns tile by 256",
                       op, @"h18g.unsupported-program");
-    if (input.length != vectorBytes)
-        return reject(diagnostics, @"H18G requires 512 input bytes in little-endian fp16 order",
+    if (linear && op.operands[@"bias"])
+        return reject(diagnostics,
+            @"H18G linear has no bias encoder; a biased linear lowers as a matmul package plus a separate add program",
+            op, @"h18g.linear-bias-unsupported");
+    // The leading (row) dimensions flatten into one 256-vector per program; the
+    // result must keep them and tile its last dimension by the proven 256.
+    NSArray<NSNumber *> *xShape = x.type.shape, *yShape = op.results[0].type.shape;
+    if (!fp16Tensor(x) || !fp16Tensor(op.results[0]) || xShape.count < 2 || xShape.count > 4 ||
+        yShape.count != xShape.count || ![xShape.lastObject isEqualToNumber:@(width)])
+        return reject(diagnostics, @"H18G requires an fp16 x whose last dimension is 256",
+                      op, @"h18g.unsupported-program");
+    NSUInteger rows = 1;
+    for (NSUInteger i = 0; i + 1 < xShape.count; ++i) {
+        if (![xShape[i] isEqualToNumber:yShape[i]])
+            return reject(diagnostics, @"H18G requires the result to keep x's leading dimensions",
+                          op, @"h18g.unsupported-program");
+        if (rows > maxPrograms / xShape[i].unsignedIntegerValue)
+            return reject(diagnostics, @"H18G emits at most 64 programs per package",
+                          op, @"h18g.unsupported-program");
+        rows *= xShape[i].unsignedIntegerValue;
+        if (!rows) return reject(diagnostics, @"H18G requires nonzero x dimensions",
+                                 op, @"h18g.unsupported-program");
+    }
+    const NSUInteger columns = yShape.lastObject.unsignedIntegerValue;
+    if (!columns || columns % width || !yShape.lastObject.unsignedIntegerValue)
+        return reject(diagnostics, @"H18G requires the result's last dimension to tile by 256",
+                      op, @"h18g.unsupported-program");
+    const NSUInteger tiles = columns / width;
+    if (rows * tiles > maxPrograms)
+        return reject(diagnostics, @"H18G emits at most 64 programs per package",
+                      op, @"h18g.unsupported-program");
+    // matmul keeps 4 arguments (x, y, transpose_x, transpose_y); a bias-free
+    // linear keeps 2 (x, weight). transpose_y=YES means the constant is
+    // [columns, reduction] (the linear layout), NO means [reduction, columns].
+    const BOOL transposeY = linear ||
+        (op.arguments[@"transpose_y"] && boolean(op.arguments[@"transpose_y"], YES));
+    const BOOL flags = linear ? (op.arguments.count == 2)
+        : (op.arguments.count == 4 && boolean(op.arguments[@"transpose_x"], NO));
+    NSArray<NSNumber *> *wShape = weights.type.shape;
+    if (!flags || !constantValue(weights) || !fp16Tensor(weights) || wShape.count != 2 ||
+        ![wShape[transposeY ? 0 : 1] isEqualToNumber:@(columns)] ||
+        ![wShape[transposeY ? 1 : 0] isEqualToNumber:@(width)])
+        return reject(diagnostics, @"H18G requires a constant rank-2 fp16 weight matching its transpose flag",
+                      op, @"h18g.unsupported-program");
+    if (input.length != rows * vectorBytes)
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"H18G requires %lu input bytes in little-endian fp16 order (one %d-byte row vector per program)",
+            (unsigned long)(rows * vectorBytes), (int)vectorBytes],
                       op, @"h18g.invalid-input");
     NSData *data = [ANEBlobResolver loadConstantForOperation:weights.producer
-        expectedBytes:weightBytes modelRoot:modelRoot diagnostics:diagnostics];
+        expectedBytes:tiles * weightBytes modelRoot:modelRoot diagnostics:diagnostics];
     if (!data) return NO;
-    NSMutableData *pack = [NSMutableData dataWithLength:packBytes];
-    encode(static_cast<uint8_t *>(pack.mutableBytes),
-           static_cast<const uint8_t *>(input.bytes), static_cast<const uint8_t *>(data.bytes));
-    NSDictionary *program = @{@"file": @"program-0.anep"};
+    const uint16_t *source = static_cast<const uint16_t *>(data.bytes);
+    NSMutableArray<NSData *> *payloads = [NSMutableArray arrayWithCapacity:rows * tiles];
+    NSMutableArray<NSDictionary *> *programs = [NSMutableArray arrayWithCapacity:rows * tiles];
+    for (NSUInteger row = 0; row < rows; ++row) {
+        for (NSUInteger tile = 0; tile < tiles; ++tile) {
+            // Slice the [256, columns] slab for this tile into the row-major
+            // [256,256] weight the proven encoder packs (transposing first for
+            // the [columns,256] layouts).
+            std::array<uint16_t, width * width> slab;
+            for (std::size_t k = 0; k < width; ++k)
+                for (std::size_t n = 0; n < width; ++n)
+                    slab[k * width + n] = transposeY
+                        ? source[(tile * width + n) * width + k]
+                        : source[k * columns + tile * width + n];
+            NSMutableData *pack = [NSMutableData dataWithLength:packBytes];
+            encode(static_cast<uint8_t *>(pack.mutableBytes),
+                   static_cast<const uint8_t *>(input.bytes) + row * vectorBytes,
+                   reinterpret_cast<const uint8_t *>(slab.data()));
+            [payloads addObject:pack];
+            [programs addObject:@{
+                @"file": [NSString stringWithFormat:@"program-%lu.anep",
+                          (unsigned long)(programs.count)],
+                @"row": @(row), @"columnTile": @(tile),
+                @"inputByteOffset": @(row * vectorBytes),
+                @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
+                @"bytes": @(packBytes), @"taskDescriptors": @(taskCount),
+            }];
+        }
+    }
     NSDictionary *manifest = @{
         @"schema": @"mil-hwxc.h18g-anep-package.v1", @"target": @"H18G",
-        @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": @[program],
+        @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": programs,
+        @"rows": @(rows), @"columnTiles": @(tiles), @"columns": @(columns),
         @"runProg": @{@"bufs": @(bufs), @"text": @(text), @"text_const": @(textConst),
                       @"kern": @(kern), @"kern_slot": @(kernSlot)},
     };
-    return writePackage(directory, @"H18G", manifest, @[pack], @[program], error);
+    return writePackage(directory, @"H18G", manifest, payloads, programs, error);
 }
 
 @implementation ANEH14Compiler
