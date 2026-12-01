@@ -892,28 +892,132 @@ static BOOL writePackage(NSURL *directory, NSString *target, NSDictionary *manif
                         options:NSDataWritingAtomic error:error];
 }
 
-/// H18G lowers one matmul or bias-free linear whose reduction is the proven 256
-/// and whose columns tile by 256. Each (row, column tile) pair emits one ANEP
-/// pack that is byte-for-byte the device-proven 256 matvec program, so a [M,256]
-/// x [256,256*T] compile produces M*T identical-layout programs that the driver
-/// runs independently; their 256-wide outputs concatenate into the full result.
-static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *> *operations,
-                       NSData *input, NSURL *modelRoot, NSURL *directory,
-                       ANEDiagnosticEngine *diagnostics, NSError **error) {
+/// H18G lowers one elementwise add whose operands share a shape that tiles by
+/// 256 on the last dimension. Each (row, column tile) pair emits one oracle
+/// 256-elementwise-add ANEP pack. A constant second operand (the bias-add form)
+/// embeds from the const blob; a runtime second operand takes its vectors from
+/// --input, which concatenates the runtime operand tensors in input order.
+static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
+                           NSArray<ANEGraphOperation *> *operations,
+                           NSData *input, NSURL *modelRoot, NSURL *directory,
+                           ANEDiagnosticEngine *diagnostics, NSError **error) {
     using namespace ane::h18g;
     constexpr NSUInteger maxPrograms = 64;
-    ANEGraphOperation *op = operations[0];
+    ANEGraphValue *x = op.operands[@"x"].value, *y = op.operands[@"y"].value;
+    // add commutes: normalize `a` to a runtime operand and `b` to the other.
+    ANEGraphValue *a = x, *b = y;
+    if (constantValue(x) && !constantValue(y)) { a = y; b = x; }
+    const BOOL runtimeB = !constantValue(b);
+    const NSUInteger expectedInputs = runtimeB ? 2 : 1;
+    if (operations.count != 1 || op.arguments.count != 2 ||
+        function.inputs.count != expectedInputs || a != function.inputs[0] ||
+        (runtimeB && b != function.inputs[1]))
+        return reject(diagnostics, @"H18G lowers one fp16 add of same-shape tensors tiling by 256",
+                      op, @"h18g.unsupported-program");
+    NSArray<NSNumber *> *aShape = a.type.shape, *bShape = b.type.shape;
+    if (!fp16Tensor(a) || !fp16Tensor(b) || !fp16Tensor(op.results[0]) ||
+        aShape.count < 1 || aShape.count > 4 ||
+        ![aShape isEqualToArray:op.results[0].type.shape])
+        return reject(diagnostics, @"H18G add requires same-shape fp16 operands",
+                      op, @"h18g.unsupported-program");
+    const NSUInteger columns = aShape.lastObject.unsignedIntegerValue;
+    // b broadcasts: same shape, or a rank-1 [columns] operand (the bias form).
+    const BOOL columnB = bShape.count == 1 &&
+        [bShape[0] isEqualToNumber:@(columns)];
+    if (!columns || columns % width ||
+        (!columnB && ![aShape isEqualToArray:bShape]))
+        return reject(diagnostics, @"H18G add requires the last dimension to tile by 256",
+                      op, @"h18g.unsupported-program");
+    const NSUInteger tiles = columns / width;
+    NSUInteger rows = 1;
+    for (NSUInteger i = 0; i + 1 < aShape.count; ++i)
+        rows *= aShape[i].unsignedIntegerValue;
+    if (rows * tiles > maxPrograms)
+        return reject(diagnostics, @"H18G emits at most 64 programs per package",
+                      op, @"h18g.unsupported-program");
+    const NSUInteger tensorBytes = rows * columns * 2;
+    const NSUInteger bBytes = columnB ? columns * 2 : tensorBytes;
+    const uint16_t *bBits = nullptr;
+    NSData *bData;
+    if (runtimeB) {
+        if (input.length != tensorBytes + bBytes)
+            return reject(diagnostics, [NSString stringWithFormat:
+                @"H18G add requires %lu input bytes (both operand tensors, fp16 little-endian)",
+                (unsigned long)(tensorBytes + bBytes)], op, @"h18g.invalid-input");
+    } else {
+        if (input.length != tensorBytes)
+            return reject(diagnostics, [NSString stringWithFormat:
+                @"H18G add requires %lu input bytes (one operand tensor, fp16 little-endian)",
+                (unsigned long)tensorBytes], op, @"h18g.invalid-input");
+        bData = [ANEBlobResolver loadConstantForOperation:b.producer
+            expectedBytes:bBytes modelRoot:modelRoot diagnostics:diagnostics];
+        if (!bData) return NO;
+        bBits = static_cast<const uint16_t *>(bData.bytes);
+    }
+    const uint16_t *inBits = static_cast<const uint16_t *>(input.bytes);
+    const uint16_t *bBase = runtimeB ? inBits + tensorBytes / 2 : bBits;
+    NSMutableArray<NSData *> *payloads = [NSMutableArray arrayWithCapacity:rows * tiles];
+    NSMutableArray<NSDictionary *> *programs = [NSMutableArray arrayWithCapacity:rows * tiles];
+    for (NSUInteger row = 0; row < rows; ++row) {
+        for (NSUInteger tile = 0; tile < tiles; ++tile) {
+            const NSUInteger elem = row * columns + tile * width;
+            const NSUInteger bElem = columnB ? tile * width : elem;
+            NSMutableData *pack = [NSMutableData dataWithLength:addPackBytes];
+            encodeAdd(static_cast<uint8_t *>(pack.mutableBytes),
+                      reinterpret_cast<const uint8_t *>(inBits + elem),
+                      reinterpret_cast<const uint8_t *>(bBase + bElem));
+            [payloads addObject:pack];
+            NSMutableDictionary *program = [@{
+                @"file": [NSString stringWithFormat:@"program-%lu.anep",
+                          (unsigned long)(programs.count)],
+                @"kind": @"add",
+                @"row": @(row), @"columnTile": @(tile),
+                @"inputByteOffset": @(elem * 2),
+                @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
+                @"bytes": @(addPackBytes), @"taskDescriptors": @(1),
+                @"runProg": @{@"bufs": @(bufs), @"text": @(addText),
+                              @"text_const": @(textConst)},
+            } mutableCopy];
+            if (runtimeB) program[@"inputBByteOffset"] = @(tensorBytes + bElem * 2);
+            [programs addObject:program];
+        }
+    }
+    NSDictionary *manifest = @{
+        @"schema": @"mil-hwxc.h18g-anep-package.v1", @"target": @"H18G",
+        @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": programs,
+        @"rows": @(rows), @"columnTiles": @(tiles), @"columns": @(columns),
+    };
+    return writePackage(directory, @"H18G", manifest, payloads, programs, error);
+}
+
+/// H18G lowers one matmul, one same-shape add, or one linear (biased or not)
+/// whose working width is the proven 256. Each (row, column tile) pair emits one
+/// ANEP pack that is byte-for-byte the device-proven 256 matvec program for the
+/// matvec half, and one oracle 256-elementwise-add pack per tile for adds and
+/// linear biases; the driver runs the programs independently and their
+/// 256-wide outputs concatenate into the full result.
+static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *operations,
+                        ANEGraphFunction *function, NSData *input, NSURL *modelRoot,
+                        NSURL *directory, ANEDiagnosticEngine *diagnostics,
+                        NSError **error) {
+    using namespace ane::h18g;
+    constexpr NSUInteger maxPrograms = 64;
+    const BOOL isAdd = [op.operationName isEqualToString:@"add"];
+    if (isAdd) return compileH18GAdd(function, op, operations, input, modelRoot,
+                                   directory, diagnostics, error);
     ANEGraphValue *x = op.operands[@"x"].value;
     const BOOL linear = [op.operationName isEqualToString:@"linear"];
     ANEGraphValue *weights = linear ? op.operands[@"weight"].value : op.operands[@"y"].value;
+    ANEGraphValue *bias = linear ? op.operands[@"bias"].value : nil;
     if (operations.count != 1 || (!linear && ![op.operationName isEqualToString:@"matmul"]) ||
         function.inputs.count != 1 || x != function.inputs[0])
-        return reject(diagnostics, @"H18G lowers one fp16 matmul or bias-free linear whose reduction is 256 and whose columns tile by 256",
+        return reject(diagnostics, @"H18G lowers one fp16 matmul or biased/bias-free linear whose reduction is 256 and whose columns tile by 256",
                       op, @"h18g.unsupported-program");
-    if (linear && op.operands[@"bias"])
+    if (linear && bias && (!constantValue(bias) || !fp16Tensor(bias) ||
+        bias.type.shape.count != 1))
         return reject(diagnostics,
-            @"H18G linear has no bias encoder; a biased linear lowers as a matmul package plus a separate add program",
-            op, @"h18g.linear-bias-unsupported");
+            @"H18G linear needs a constant rank-1 fp16 bias",
+            op, @"h18g.unsupported-program");
     // The leading (row) dimensions flatten into one 256-vector per program; the
     // result must keep them and tile its last dimension by the proven 256.
     NSArray<NSNumber *> *xShape = x.type.shape, *yShape = op.results[0].type.shape;
@@ -938,7 +1042,7 @@ static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *>
         return reject(diagnostics, @"H18G requires the result's last dimension to tile by 256",
                       op, @"h18g.unsupported-program");
     const NSUInteger tiles = columns / width;
-    if (rows * tiles > maxPrograms)
+    if (rows * tiles * (bias ? 2 : 1) > maxPrograms)
         return reject(diagnostics, @"H18G emits at most 64 programs per package",
                       op, @"h18g.unsupported-program");
     // matmul keeps 4 arguments (x, y, transpose_x, transpose_y); a bias-free
@@ -946,7 +1050,7 @@ static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *>
     // [columns, reduction] (the linear layout), NO means [reduction, columns].
     const BOOL transposeY = linear ||
         (op.arguments[@"transpose_y"] && boolean(op.arguments[@"transpose_y"], YES));
-    const BOOL flags = linear ? (op.arguments.count == 2)
+    const BOOL flags = linear ? (op.arguments.count == (bias ? 3 : 2))
         : (op.arguments.count == 4 && boolean(op.arguments[@"transpose_x"], NO));
     NSArray<NSNumber *> *wShape = weights.type.shape;
     if (!flags || !constantValue(weights) || !fp16Tensor(weights) || wShape.count != 2 ||
@@ -962,9 +1066,18 @@ static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *>
     NSData *data = [ANEBlobResolver loadConstantForOperation:weights.producer
         expectedBytes:tiles * weightBytes modelRoot:modelRoot diagnostics:diagnostics];
     if (!data) return NO;
+    const uint16_t *biasBits = nullptr;
+    NSData *biasData;
+    if (bias) {
+        biasData = [ANEBlobResolver loadConstantForOperation:bias.producer
+            expectedBytes:columns * 2 modelRoot:modelRoot diagnostics:diagnostics];
+        if (!biasData) return NO;
+        biasBits = static_cast<const uint16_t *>(biasData.bytes);
+    }
     const uint16_t *source = static_cast<const uint16_t *>(data.bytes);
-    NSMutableArray<NSData *> *payloads = [NSMutableArray arrayWithCapacity:rows * tiles];
-    NSMutableArray<NSDictionary *> *programs = [NSMutableArray arrayWithCapacity:rows * tiles];
+    const uint16_t *xBits = static_cast<const uint16_t *>(input.bytes);
+    NSMutableArray<NSData *> *payloads = [NSMutableArray arrayWithCapacity:rows * tiles * 2];
+    NSMutableArray<NSDictionary *> *programs = [NSMutableArray arrayWithCapacity:rows * tiles * 2];
     for (NSUInteger row = 0; row < rows; ++row) {
         for (NSUInteger tile = 0; tile < tiles; ++tile) {
             // Slice the [256, columns] slab for this tile into the row-major
@@ -984,11 +1097,42 @@ static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *>
             [programs addObject:@{
                 @"file": [NSString stringWithFormat:@"program-%lu.anep",
                           (unsigned long)(programs.count)],
+                @"kind": @"matvec",
                 @"row": @(row), @"columnTile": @(tile),
                 @"inputByteOffset": @(row * vectorBytes),
                 @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
                 @"bytes": @(packBytes), @"taskDescriptors": @(taskCount),
             }];
+            if (biasBits) {
+                // The bias-add pack for this tile. Its first input is the
+                // matvec's fp16 output for the tile, computed here with the
+                // engine's round-half-away conversion so the pack's embedded
+                // operand equals what a live matvec run produces.
+                std::array<uint16_t, width> tileOut;
+                for (std::size_t n = 0; n < width; ++n) {
+                    float sum = 0;
+                    for (std::size_t k = 0; k < width; ++k)
+                        sum += floatFromFp16(xBits[row * width + k]) *
+                               floatFromFp16(slab[k * width + n]);
+                    tileOut[n] = fp16FromFloat(sum);
+                }
+                NSMutableData *addPack = [NSMutableData dataWithLength:addPackBytes];
+                encodeAdd(static_cast<uint8_t *>(addPack.mutableBytes),
+                          reinterpret_cast<const uint8_t *>(tileOut.data()),
+                          reinterpret_cast<const uint8_t *>(biasBits + tile * width));
+                [payloads addObject:addPack];
+                [programs addObject:@{
+                    @"file": [NSString stringWithFormat:@"program-%lu.anep",
+                              (unsigned long)(programs.count)],
+                    @"kind": @"add-bias",
+                    @"row": @(row), @"columnTile": @(tile),
+                    @"addsBiasToProgram": @(programs.count - 1),
+                    @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
+                    @"bytes": @(addPackBytes), @"taskDescriptors": @(1),
+                    @"runProg": @{@"bufs": @(bufs), @"text": @(addText),
+                                  @"text_const": @(textConst)},
+                }];
+            }
         }
     }
     NSDictionary *manifest = @{
@@ -1081,8 +1225,8 @@ static BOOL compileH18G(ANEGraphFunction *function, NSArray<ANEGraphOperation *>
             lastOperation, chain ? code(target, @"unsupported-chain")
                                  : unsupported);
     if (h18g)
-        return compileH18G(function, sourceOperations, input, modelRoot, directory,
-                           diagnostics, error);
+        return compileH18G(lastOperation, sourceOperations, function, input,
+                           modelRoot, directory, diagnostics, error);
     NSMutableSet<NSString *> *inputNames = [NSMutableSet set];
     for (ANEGraphValue *input in function.inputs) {
         [inputNames addObject:input.name];

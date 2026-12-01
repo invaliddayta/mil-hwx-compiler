@@ -168,16 +168,20 @@ def main():
             mil_matmul("[1, 512]", "[512, 256]", "[1, 256]"))
         result = compile_h18g(compiler, root, "out-r1", root / "x1.fp16")
         assert result.returncode != 0 and "h18g.unsupported-program" in result.stderr
+        # A biased linear now lowers (matvec + add-bias per tile); a non-tensor
+        # or mismatched bias still refuses.
         (root / "model.mil").write_text(
             mil_linear("[1, 256]", "[256, 256]", "[1, 256]", bias=True))
         result = compile_h18g(compiler, root, "out-r2", root / "x1.fp16")
-        assert result.returncode != 0 and "h18g.linear-bias-unsupported" in result.stderr
+        assert result.returncode != 0 and \
+            ("ane.model.missing-blob" in result.stderr or
+             "h18g" in result.stderr)
         write_weights(root, W, 384)
         (root / "model.mil").write_text(
             mil_matmul("[1, 256]", "[256, 384]", "[1, 384]"))
         result = compile_h18g(compiler, root, "out-r3", root / "x1.fp16")
         assert result.returncode != 0 and "h18g.unsupported-program" in result.stderr
-        print("refusals: reduction!=256, biased linear, non-256-tiled columns")
+        print("refusals: reduction!=256, missing bias blob, non-256-tiled columns")
 
 
 if __name__ == "__main__":

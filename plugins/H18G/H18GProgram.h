@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "H18GAdd.inc"
+
 namespace ane::h18g {
 
 inline constexpr std::size_t width = 256;
@@ -14,6 +16,7 @@ inline constexpr std::size_t surfaceBytes = 0x4000;
 inline constexpr std::size_t tileColumns = 16;
 inline constexpr std::size_t tileBytes = width * tileColumns * 2;
 inline constexpr std::uint32_t inputBuffer = 5;
+inline constexpr std::uint32_t inputBuffer2 = 6;
 inline constexpr std::uint32_t outputBuffer = 4;
 inline constexpr std::uint32_t kernelBuffer = 2;
 inline constexpr std::uint32_t taskCount = 2;
@@ -22,6 +25,12 @@ inline constexpr std::uint32_t text = bufs + 2 * surfaceBytes;
 inline constexpr std::uint32_t textConst = 0x280;
 inline constexpr std::uint32_t kern = text + 2 * surfaceBytes;
 inline constexpr std::uint32_t kernSlot = 1;
+
+// The elementwise add pack maps three 16 KiB surfaces before its text: two
+// inputs and one output.
+inline constexpr std::uint32_t addText = bufs + 3 * surfaceBytes;
+// Elementwise surfaces keep one fp16 on every 64-byte row pitch.
+inline constexpr std::size_t rowPitch = 64;
 
 namespace detail {
 
@@ -89,6 +98,41 @@ inline std::uint8_t *writeWords(std::uint8_t *p, const std::uint32_t (&words)[N]
 
 } // namespace detail
 
+// fp32 -> fp16 with exact midpoints rounding away from zero: the rounding the
+// T8152 engine's output conversion uses (bit-exact on the m6 digest runs).
+inline std::uint16_t fp16FromFloat(float v) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    const std::uint32_t sign = (bits >> 16) & 0x8000;
+    const int e = static_cast<int>((bits >> 23) & 0xff) - 127 + 15;
+    std::uint32_t m = bits & 0x7fffff;
+    if (e >= 31) return static_cast<std::uint16_t>(sign | 0x7c00);
+    if (e <= 0) {
+        if (e < -10) return static_cast<std::uint16_t>(sign);
+        m |= 0x800000;
+        const int shift = 14 - e;
+        std::uint16_t h = static_cast<std::uint16_t>(sign | (m >> shift));
+        if ((m & ((1u << shift) - 1)) >= (1u << (shift - 1))) ++h;
+        return h;
+    }
+    std::uint16_t h = static_cast<std::uint16_t>(sign | (e << 10) | (m >> 13));
+    if ((m & 0x1fff) >= 0x1000) ++h;
+    return h;
+}
+
+inline float floatFromFp16(std::uint16_t h) {
+    const std::uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    std::uint32_t f;
+    if (e == 0) {
+        float v = static_cast<float>(m) * 0x1p-24f;
+        return (h & 0x8000u) ? -v : v;
+    }
+    f = e == 31 ? s | 0x7f800000 | (m << 13) : s | ((e - 15 + 127) << 23) | (m << 13);
+    float v;
+    std::memcpy(&v, &f, 4);
+    return v;
+}
+
 inline constexpr std::size_t packBytes = detail::offsets.back() + surfaceBytes;
 
 // Destination is a zero-initialized ANEP buffer; input and weights are little-endian fp16.
@@ -132,6 +176,68 @@ inline void encode(std::uint8_t *out, const std::uint8_t *input, const std::uint
     writeWords(out + offsets[3], {1, 0, 0, 3, 6, outputBuffer, 7, inputBuffer, 8, kernelBuffer});
     writeWords(out + offsets[4], {1, 0, 0x18, 0, 0x20, 0, 1, 3, 0, 0, 1, 0, 0xffffffff, outputBuffer});
     writeWords(out + offsets[5], {1, 0, 0, taskCount, 0, 0, 0, 0, streamBytes});
+}
+
+// The 256-wide elementwise add pack: sections {1,2,3,4,5,7} carry the oracle
+// blobs verbatim, then the two input buffers embed their vectors at the
+// elementwise 64-byte row pitch. `a` and `b` are 256 fp16 little-endian.
+namespace detail {
+
+inline constexpr std::uint32_t addIoCount = 3;
+inline constexpr std::size_t addHeaderBytes =
+    (1 + sectionIds.size() + addIoCount) * recordBytes;
+inline constexpr std::array<std::size_t, sectionIds.size()> addSectionBytes{
+    sizeof(addGeneric), sizeof(addConst), sizeof(addStream), sizeof(addOperation),
+    sizeof(addProcedure), sizeof(addTdprop),
+};
+constexpr std::size_t addOffsets(std::size_t index) {
+    std::size_t offset = addHeaderBytes;
+    for (std::size_t i = 0; i < index; ++i)
+        offset += aligned(addSectionBytes[i]);
+    return offset;
+}
+inline constexpr std::size_t addPayload0 = addOffsets(sectionIds.size());
+
+} // namespace detail
+
+inline constexpr std::size_t addPackBytes =
+    detail::addPayload0 + 2 * surfaceBytes;
+
+inline void encodeAdd(std::uint8_t *out, const std::uint8_t *a,
+                      const std::uint8_t *b) {
+    using namespace detail;
+    writeWords(out, {0x50454e41, 1, sectionIds.size(), addIoCount, addPackBytes});
+    auto *record = out + recordBytes;
+    for (std::size_t i = 0; i < sectionIds.size(); ++i, record += recordBytes) {
+        put32(record, sectionIds[i]);
+        put32(record + 8, addSectionBytes[i]);
+        put32(record + 16, addOffsets(i));
+    }
+    writeWords(record, {inputBuffer, 0, surfaceBytes, 0, addPayload0, 0, surfaceBytes});
+    record += recordBytes;
+    writeWords(record, {inputBuffer2, 0, surfaceBytes, 0,
+                        addPayload0 + surfaceBytes, 0, surfaceBytes});
+    record += recordBytes;
+    writeWords(record, {outputBuffer, 1, surfaceBytes});
+    for (std::size_t i = 0; i < width; ++i) {
+        std::memcpy(out + addPayload0 + i * rowPitch, a + i * 2, 2);
+        std::memcpy(out + addPayload0 + surfaceBytes + i * rowPitch, b + i * 2, 2);
+    }
+    std::memcpy(out + addOffsets(0), addGeneric, sizeof(addGeneric));
+    std::memcpy(out + addOffsets(1), addConst, sizeof(addConst));
+    std::memcpy(out + addOffsets(2), addStream, sizeof(addStream));
+    std::memcpy(out + addOffsets(3), addOperation, sizeof(addOperation));
+    // The repack emits the old fixture's synthesized slot table (4,5,6); the
+    // task stream's own io records reference slots 6/7/8, and the io record
+    // class (low bits) carries direction: 0x93xx = load, 0x94xx = store,
+    // 0x95xx = kern (proven: relu's 0x23009346/0x83109640 pair on slot6 is
+    // its input, matvec's 0x23009444/0x83119640 on slot6 is its output).
+    // Here slot 6 = 0x83109640/0x23009346 -> load buf5, slot 7 = 0x2380934c
+    // -> load buf6, slot 8 = 0x24009444 -> store buf4.
+    writeWords(out + addOffsets(3) + 16,
+               {6, inputBuffer, 7, inputBuffer2, 8, outputBuffer});
+    std::memcpy(out + addOffsets(4), addProcedure, sizeof(addProcedure));
+    std::memcpy(out + addOffsets(5), addTdprop, sizeof(addTdprop));
 }
 
 } // namespace ane::h18g
