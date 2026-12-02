@@ -104,12 +104,15 @@ static BOOL quantizeFoldsIntoBoundary(ANEOperationGraph *graph,
     return isW8A8Conv(graph, operandNode(graph, node, @"input"));
 }
 
+// A weight dequant folds through weight packing; an activation dequant folds
+// into the conv's input boundary.
 static BOOL dequantizeFoldsIntoBoundary(ANEOperationGraph *graph,
                                         ANEOperationNode *node) {
     if (node.users.count == 0) return NO;
+    NSString *edge = isQuantizedWeightNode(node) ? @"weight" : @"x";
     for (ANEOperationNode *user in node.users)
         if (!isW8A8Conv(graph, user) ||
-            operandNode(graph, user, @"x") != node) return NO;
+            operandNode(graph, user, edge) != node) return NO;
     return YES;
 }
 
