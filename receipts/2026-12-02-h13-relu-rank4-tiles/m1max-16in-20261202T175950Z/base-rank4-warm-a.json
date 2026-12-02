@@ -1,0 +1,24 @@
+{
+  "plan": "out/base-rank4",
+  "mode": "warm",
+  "programs": 384000,
+  "stride": 64,
+  "elements": 24576000,
+  "payloadSha256": "3d73787c1fc04842da72bb6e1a1930ffa1d3c7b7280ab7d838add2da2edfba22",
+  "seed": 20261202,
+  "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4",
+  "outputSha256": [
+    "f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"
+  ],
+  "exact": true,
+  "deviceSeconds": [
+    15.281444485924112,
+    15.239813362006544
+  ],
+  "wallSeconds": [
+    15.804678478000142,
+    15.760891076999997
+  ],
+  "medianDeviceSeconds": 15.281444485924112,
+  "medianWallSeconds": 15.804678478000142
+}

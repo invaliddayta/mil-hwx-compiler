@@ -1,6 +1,7 @@
 # H13 relu at [1,256,1500,64]: 16 flat programs instead of the 384,000-program split
 
-2026-12-02, 13-inch M1 (T8103), kernel `7.3.0-lab-nightly`, boot `74428319`.
+2026-12-02. 13-inch M1 (T8103), kernel `7.3.0-lab-nightly`, boot `74428319`.
+16-inch M1 Max (T6001), kernel `7.3.0-lab-nightly`, boot `2c246ca1`.
 
 ## Change
 
@@ -18,7 +19,7 @@ are unchanged, and so are the LUT unaries: THEORY.MD still keeps them untiled.
 
 ## Device result
 
-`run_tiles_ab.sh`, one queue row, one boot, interleaved. The base package (compiler
+`run_tiles_ab.sh`, one queue row per host, one boot each, interleaved. The base package (compiler
 b859866, 384,000 programs, manifest about 440 MB) is too big to ship, so `make_plan.py`
 proves on the build host that every program of each package runs the same payload on the
 next contiguous slice with the same layout. It refuses otherwise and writes `plan.json`
@@ -31,22 +32,26 @@ base. cold pays `pyane_init` + constant send + exec + read + `pyane_free` per pr
 Every pass equals the reference bit for bit over all 24,576,000 elements. The reference
 is the measured relu rule `x <= 0 -> +0`: see the signed-zero note in the encoder-surface
 receipt. Input seed 20261202, normal x8, with +-0, +-65504, +-6e-8, +-6.1e-5 and +-1. The
-output sha256 `f628300f23c2136d...` is the same for base and new. Fault lines were 0
-before and 0 after.
+output sha256 `f628300f23c2136d...` is the same for base and new on both hosts. Fault
+lines were 0 before and 0 after on both.
 
-| Mode | Base (384,000 programs) device | New (16 programs) device | Speedup |
-|---|---|---|---|
-| warm | 10,382.730 ms (n=2) | 7.505 / 11.249 ms (n=10, 10) | ~920x to 1380x |
-| cold | 60,908.694 ms (n=1) | 36.335 ms (n=3) | ~1680x |
+| Host | Mode | Base (384,000 programs) device | New (16 programs) device | Speedup |
+|---|---|---|---|---|
+| 13-inch M1 | warm | 10,382.730 ms (n=2) | 7.505 / 11.249 ms (n=10, 10) | ~920x to 1380x |
+| 13-inch M1 | cold | 60,908.694 ms (n=1) | 36.335 ms (n=3) | ~1680x |
+| 16-inch M1 Max | warm | 15,281.444 ms (n=2) | 14.563 / 18.381 ms (n=10, 10) | ~830x to 1050x |
+| 16-inch M1 Max | cold | 65,456.041 ms (n=1) | 31.006 ms (n=3) | ~2110x |
 
-Wall per pass, warm: 11,022.466 ms base, 62.586 / 75.974 ms new. The new wall is mostly
-the host packing that both arms share per element.
+Wall per pass, warm: 13-inch 11,022.466 ms base, 62.586 / 75.974 ms new; 16-inch
+15,804.678 ms base, 63.797 / 65.585 ms new. The new wall is mostly the host packing
+that both arms share per element.
 
-The two new warm blocks differ (7.505 and 11.249 ms medians, each tight: 7.396 to 7.919
-and 10.806 to 11.749). The base arm ran between them. The cause is not measured.
+On both hosts the two new warm blocks differ (13-inch 7.505 and 11.249 ms medians,
+16-inch 14.563 and 18.381). The base arm ran between them. The cause is not measured.
 
-The 16-inch M1 Max row was not run: that host stopped answering ssh at 15:56:50Z, before
-this row was queued.
+Raw results: `m1-13in-20261202T161100Z/` and `m1max-16in-20261202T175950Z/` (host
+names and the home path rewritten). The 16-inch row ran after that host answered ssh
+again; it had been unreachable from 15:56:50Z.
 
 ## Reproduce
 
