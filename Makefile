@@ -152,6 +152,9 @@ $(BUILD)/matmul_gelu_exec: tests/hardware/run_matmul_gelu.mm $(RUNTIME_BUNDLE_SO
 $(BUILD)/compiler_ab_benchmark: tests/hardware/benchmark_compiler_ab.mm tests/hardware/ANEAppleBaselineRuntime.mm $(BENCHMARK_STATS_SOURCES) $(RUNTIME_BUNDLE_SOURCES) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(RUNTIME_INCLUDES) -Itests/hardware $^ $(FRAMEWORKS) -framework IOSurface -ldl -o $@
 
+$(BUILD)/test_stage_nonce: tests/hardware/test_stage_nonce.mm tests/hardware/ANEAppleBaselineRuntime.mm $(RUNTIME_BUNDLE_SOURCES) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $(RUNTIME_INCLUDES) -Itests/hardware $^ $(FRAMEWORKS) -framework IOSurface -ldl -o $@
+
 $(BUILD)/profile_program_chain: tests/hardware/profile_program_chain.mm $(BENCHMARK_STATS_SOURCES) $(RUNTIME_BUNDLE_SOURCES) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(RUNTIME_INCLUDES) $^ $(FRAMEWORKS) -framework IOSurface -ldl -o $@
 

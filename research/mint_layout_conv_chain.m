@@ -97,9 +97,19 @@ int main(int argc, const char *argv[]) {
                 @"data": weights,
             },
         };
-        id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+        // aned resolves the staged model at $TMPDIR/<hexStringIdentifier>
+        // and the ident hashes only the descriptor inputs, so identical or
+        // same-structure opens share one directory. A per-open nonce in
+        // optionsPlist makes the ident (and thus the staging dir) unique;
+        // concurrent or repeated opens can never collide with, overwrite,
+        // or read another model's staged files.
+        NSData *optionsPlist = [NSPropertyListSerialization
+            dataWithPropertyList:@{@"stage_nonce": NSUUID.UUID.UUIDString}
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0 error:nil];
+        id descriptor = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
             descriptorClass, @selector(modelWithMILText:weights:optionsPlist:),
-            milData, weightMap, nil);
+            milData, weightMap, optionsPlist);
         id model = descriptor ?
             ((id (*)(Class, SEL, id))objc_msgSend)(modelClass,
                 @selector(inMemoryModelWithDescriptor:), descriptor) : nil;

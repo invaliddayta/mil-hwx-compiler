@@ -22,6 +22,10 @@ static BOOL baselineFailure(NSError **error, NSInteger code,
     NSString *_temporaryDirectory;
 }
 
+- (NSString *)stagingDirectory {
+    return _temporaryDirectory;
+}
+
 - (instancetype)initWithMILData:(NSData *)milData
                              qos:(unsigned int)qos
                            error:(NSError **)error {
@@ -40,9 +44,19 @@ static BOOL baselineFailure(NSError **error, NSInteger code,
                         @"ANE in-memory compiler classes are unavailable");
         return nil;
     }
+    // aned resolves the staged model at $TMPDIR/<hexStringIdentifier> and
+    // the ident hashes only the descriptor inputs, so identical or
+    // same-structure opens share one directory. A per-open nonce in
+    // optionsPlist makes the ident (and thus the staging dir) unique;
+    // concurrent or repeated opens can never collide with, overwrite, or
+    // read another model's staged files.
+    NSData *optionsPlist = [NSPropertyListSerialization
+        dataWithPropertyList:@{@"stage_nonce": NSUUID.UUID.UUIDString}
+                      format:NSPropertyListBinaryFormat_v1_0
+                     options:0 error:nil];
     id descriptor = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
         descriptorClass, @selector(modelWithMILText:weights:optionsPlist:),
-        milData, @{}, nil);
+        milData, @{}, optionsPlist);
     id wrapper = ((id (*)(id, SEL, id))objc_msgSend)(
         wrapperClass, @selector(inMemoryModelWithDescriptor:), descriptor);
     NSString *identifier = ((id (*)(id, SEL))objc_msgSend)(

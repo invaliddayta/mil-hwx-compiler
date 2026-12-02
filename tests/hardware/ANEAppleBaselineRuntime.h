@@ -9,6 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) double compileMicroseconds;
 @property(nonatomic, readonly) double loadMicroseconds;
 @property(nonatomic, readonly, getter=isLoaded) BOOL loaded;
+@property(nonatomic, readonly, copy) NSString *stagingDirectory;
 
 - (nullable instancetype)initWithMILData:(NSData *)milData
                                      qos:(unsigned int)qos
