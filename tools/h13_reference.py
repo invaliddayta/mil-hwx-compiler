@@ -403,7 +403,9 @@ def _broadcast_values(value, shape):
 
 
 def _binary(name, left, right, result_type):
-    """Evaluate the measured H13 binary datapath, including its unsigned zero products."""
+    """Evaluate the measured H13 binary datapath, including its unsigned zeros:
+    mul, maximum and minimum never return -0 (maximum/minimum measured in
+    receipts/2026-12-02-h13-signed-zero)."""
     left_shape = left.shape if isinstance(left, Tensor) else ()
     right_shape = right.shape if isinstance(right, Tensor) else ()
     shape = _broadcast_shape(left_shape, right_shape)
@@ -421,7 +423,8 @@ def _binary(name, left, right, result_type):
     for left_value, right_value in zip(_broadcast_values(left, shape),
                                        _broadcast_values(right, shape)):
         value = fp16(operations[name](left_value, right_value))
-        values.append(0.0 if name == "mul" and value == 0.0 else value)
+        unsigned = name in ("mul", "maximum", "minimum")
+        values.append(0.0 if unsigned and value == 0.0 else value)
     return Tensor("fp16", shape, tuple(values))
 
 

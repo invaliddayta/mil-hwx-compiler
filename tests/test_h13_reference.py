@@ -75,6 +75,35 @@ def test_h13_mul_zero_sign():
     assert output["y"] == fp16([0.0, -2.0])
 
 
+def test_h13_maximum_minimum_relu_zero_sign():
+    # Measured on the 13-inch M1 (receipts/2026-12-02-h13-signed-zero): maximum,
+    # minimum and relu never return -0; every zero result is +0, subnormals stay.
+    x = [-0.0, 0.0, -0.0, -1.0, 1.0, -2 ** -24, 2 ** -24]
+    z = [0.0, -0.0, -0.0, -0.0, -0.0, 0.0, -0.0]
+    for op, expected in (("maximum", [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2 ** -24]),
+                         ("minimum", [0.0, 0.0, 0.0, -1.0, 0.0, -2 ** -24, 0.0])):
+        mil = f"""program(1.3)
+[buildInfo = dict<string, string>({{}})]
+{{
+  func main<ios18>(tensor<fp16, [7]> x, tensor<fp16, [7]> z) {{
+    tensor<fp16, [7]> y = {op}(x = x, y = z)[name = string("op")];
+  }} -> (y);
+}}
+"""
+        output = h13_reference.evaluate(mil, Path("."), {"x": fp16(x), "z": fp16(z)})
+        assert output["y"] == fp16(expected), (op, values(output["y"]))
+    mil = """program(1.3)
+[buildInfo = dict<string, string>({})]
+{
+  func main<ios18>(tensor<fp16, [3]> x) {
+    tensor<fp16, [3]> y = relu(x = x)[name = string("relu")];
+  } -> (y);
+}
+"""
+    output = h13_reference.evaluate(mil, Path("."), {"x": fp16([-0.0, -1.0, 2.0])})
+    assert output["y"] == fp16([0.0, 0.0, 2.0])
+
+
 def test_blob_matmul_transposes():
     mil = """program(1.3)
 [buildInfo = dict<string, string>({})]

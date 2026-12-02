@@ -1,0 +1,54 @@
+host 13-inch-M1 boot 3fe16d6d-1506-48d5-83dc-87e9f604427d kernel 7.3.0-2-20261110.1-lab-ARCH
+5fc7ed9df09f89f6563af5611af8d372f6aafc32e9ef16ddcc49075f83f7f163  sz_probe.py
+f87f05396775b17964be552d54bbe93de92b80853e1b1be0b4f78d5fa813dc46  tools/h13_reference.py
+835bc526b61ba620289faf8be915f09cebe0da4db900a0152664181410b26b3e  tools/h13_run_linux.py
+789f5df961cd62d19199539718cbf7b4c4ff6fed93b761358eb4d050f320fb11  research/h13_td.py
+f62235fe8f802040d33e958ac02190fad756b6d211da853e171d796db3f647a2  research/inspect_anec.py
+79e6283dd4e295edf3889828b6db886900a2d2fec4ec60d6a77c25eeada61527  ./maximum.mil
+4e9eb944214dd4cfb60d9baa9ebc89ef5bfbc8d6dbc1964fa206b5788dd86821  ./minimum.mil
+d25f19e9ed0d7f33cea33a80cd60caa408a8a23ddd49167b95688b2e6938f425  ./relu.mil
+3d73787c1fc04842da72bb6e1a1930ffa1d3c7b7280ab7d838add2da2edfba22  pkg-maximum/program-0.anec
+4329bb12e358856eab9d28f103e043588b4b73e44b34c5dee9bd856c79e5b4be  pkg-minimum/program-0.anec
+c7cc9781af1bd2c00583291a4cdaca7db90462674abcaa6011d2622d39f3902f  pkg-relu/program-0.anec
+faults-before 6
+maximum lanes differing from reference: 22
+   {'x': '8000', 'y': '0000', 'device': '0000', 'reference': '8000'}
+   {'x': '0000', 'y': '8000', 'device': '0000', 'reference': '0000'}
+   {'x': '8000', 'y': '8000', 'device': '0000', 'reference': '8000'}
+   {'x': '0000', 'y': '0000', 'device': '0000', 'reference': '0000'}
+   {'x': 'bc00', 'y': '8000', 'device': '0000', 'reference': '8000'}
+   {'x': '8000', 'y': 'bc00', 'device': '0000', 'reference': '8000'}
+   {'x': '3c00', 'y': '8000', 'device': '3c00', 'reference': '3c00'}
+   {'x': '8000', 'y': '3c00', 'device': '3c00', 'reference': '3c00'}
+   {'x': 'bc00', 'y': '0000', 'device': '0000', 'reference': '0000'}
+   {'x': '0000', 'y': 'bc00', 'device': '0000', 'reference': '0000'}
+   {'x': '8001', 'y': '0000', 'device': '0000', 'reference': '0000'}
+   {'x': '0001', 'y': '8000', 'device': '0001', 'reference': '0001'}
+minimum lanes differing from reference: 27
+   {'x': '8000', 'y': '0000', 'device': '0000', 'reference': '8000'}
+   {'x': '0000', 'y': '8000', 'device': '0000', 'reference': '0000'}
+   {'x': '8000', 'y': '8000', 'device': '0000', 'reference': '8000'}
+   {'x': '0000', 'y': '0000', 'device': '0000', 'reference': '0000'}
+   {'x': 'bc00', 'y': '8000', 'device': 'bc00', 'reference': 'bc00'}
+   {'x': '8000', 'y': 'bc00', 'device': 'bc00', 'reference': 'bc00'}
+   {'x': '3c00', 'y': '8000', 'device': '0000', 'reference': '8000'}
+   {'x': '8000', 'y': '3c00', 'device': '0000', 'reference': '8000'}
+   {'x': 'bc00', 'y': '0000', 'device': 'bc00', 'reference': 'bc00'}
+   {'x': '0000', 'y': 'bc00', 'device': 'bc00', 'reference': 'bc00'}
+   {'x': '8001', 'y': '0000', 'device': '8001', 'reference': '8001'}
+   {'x': '0001', 'y': '8000', 'device': '0000', 'reference': '8000'}
+relu lanes differing from reference: 22
+   {'x': '8000', 'y': None, 'device': '0000', 'reference': '8000'}
+   {'x': '0000', 'y': None, 'device': '0000', 'reference': '0000'}
+   {'x': '8000', 'y': None, 'device': '0000', 'reference': '8000'}
+   {'x': '0000', 'y': None, 'device': '0000', 'reference': '0000'}
+   {'x': 'bc00', 'y': None, 'device': '0000', 'reference': '0000'}
+   {'x': '8000', 'y': None, 'device': '0000', 'reference': '8000'}
+   {'x': '3c00', 'y': None, 'device': '3c00', 'reference': '3c00'}
+   {'x': '8000', 'y': None, 'device': '0000', 'reference': '8000'}
+   {'x': 'bc00', 'y': None, 'device': '0000', 'reference': '0000'}
+   {'x': '0000', 'y': None, 'device': '0000', 'reference': '0000'}
+   {'x': '8001', 'y': None, 'device': '0000', 'reference': '0000'}
+   {'x': '0001', 'y': None, 'device': '0001', 'reference': '0001'}
+faults-after 6
+DONE results-20261202T173856Z
