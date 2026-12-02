@@ -1,0 +1,702 @@
+{
+  "case": "h17mv_mask_m1_k1024_n16",
+  "compiler": {
+    "command": [
+      "/tmp/opus-m5ane-oracle/bin/ane-compile-hwx",
+      "CAPTURE_DIR",
+      "OUTPUT_DIR",
+      "h17"
+    ],
+    "decoder_sha256": "789f5df961cd62d19199539718cbf7b4c4ff6fed93b761358eb4d050f320fb11",
+    "driver_sha256": "187e519261cf17f388440b95436dab1407c6dadd660ca1662e0d22301d7894f0",
+    "host": "studio-host.local",
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "tool": "/tmp/opus-m5ane-oracle/bin/ane-compile-hwx",
+    "tool_sha256": "55261e5a9b2c0d5031bc1135375bb383eb7dfca1745d56dcfcee83707d5f04df"
+  },
+  "constant_section": {
+    "chunk_bytes": 2048,
+    "chunk_count": 8,
+    "chunks": [
+      {
+        "nonzero_bytes": 0,
+        "offset": 0,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 2048,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 4096,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 6144,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 8192,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 10240,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 12288,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 0,
+        "offset": 14336,
+        "sha256": "e5a00aa9991ac8a5ee3109844d84a55583bd20572ad3ffcd42792f3c36b183ad",
+        "size": 2048
+      }
+    ],
+    "nonzero_bytes": 0,
+    "nonzero_fp16_words": null,
+    "prefix_128_nonzero_bytes": 0,
+    "prefix_128_sha256": "38723a2e5e8a17aa7950dc008209944e898f69a7bd10a23c839d341e935fd5ca",
+    "sha256": "4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe",
+    "size": 16384,
+    "tail_after_128_nonzero_bytes": 0
+  },
+  "error": null,
+  "family": "matvec_probe",
+  "hwx_bytes": 81920,
+  "hwx_sha256": "6017bf5451787f1a8f09cdd88ad99692e4caba4cab89e72c68af54fe164bc378",
+  "kernel_section": {
+    "chunk_bytes": 2048,
+    "chunk_count": 16,
+    "chunks": [
+      {
+        "nonzero_bytes": 1928,
+        "offset": 0,
+        "sha256": "3ea2fc81e42a77388cd13b467b1b14bb05e0652a92f2966260747dc0a35279b4",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 2048,
+        "sha256": "b2e8907c5905e86692b7fd34a91ad8861851bf6c696e56f7d11e86bf31d70737",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 4096,
+        "sha256": "8aafc88d3092250bd9b098ec2829e7c7c8a38513c02d11c81b23e570e4bcfd64",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 6144,
+        "sha256": "871b7f677a9ff7a237cc657e3b896fa685fcee23170f0ba8424a138d982853f3",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 8192,
+        "sha256": "4970a42f153a768411ad1dd292a093b886e26f7cd67283b8a0c8de920f9c342b",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 10240,
+        "sha256": "5508205eeaab9a9ea4cd72a4eaca263aedcaf4fb72a5a5665dd647abe62539ac",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 12288,
+        "sha256": "d8a9964f343ea70f23329b62835b6ba9841b8099756d1d89c928f875cfaa1607",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 14336,
+        "sha256": "bb8feed9a7adda962b21c0a6daa4a5e2f94caa81e30268975226cafc39147710",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 16384,
+        "sha256": "d254f1b329e85acd1e44972ea1990882b50ae755171f2c628158b129294bbe2d",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 18432,
+        "sha256": "0ab29691fcf7236ba55189afc87fd61b883708442b923298d560d9f6d5107a37",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 20480,
+        "sha256": "194d06451fdb41aa9395e309a3f53ae27a945685fe1469f1fa55fe517b2e5999",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 22528,
+        "sha256": "4f39ecf9219bdc0125180891082c1e7d9e7bc6cd92c68f6071c060e18fef1cf4",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 24576,
+        "sha256": "7c8dc281b4e3db6d377c06c265df07cb2d0f4784a9dd9ea9e43c49fa840142a5",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 26624,
+        "sha256": "58098b13add68acda182790fd9ba794fdd17d749e1cc8c9b4373e7bc9cf0772e",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 28672,
+        "sha256": "d9b9d50925b46c18c95c791de718bf2925453ce3277712e4008dab1653c87a0d",
+        "size": 2048
+      },
+      {
+        "nonzero_bytes": 2048,
+        "offset": 30720,
+        "sha256": "ea5758e7e80af75aba02b1cd543ced8d4a811279fcc133d9cee7f72c166e6cd4",
+        "size": 2048
+      }
+    ],
+    "nonzero_bytes": 32648,
+    "nonzero_fp16_words": null,
+    "prefix_128_nonzero_bytes": 8,
+    "prefix_128_sha256": "d8a7bd7311c72452a1ccb687d2dbb376bf99456ae4e177a9f667a0216159a48b",
+    "sha256": "674ba60793b3f0a5d81db1bf534ba7f071a1401f82dd26d1daa4bc2bfd65c22e",
+    "size": 32768,
+    "tail_after_128_nonzero_bytes": 32640
+  },
+  "mil": "program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n  func main<ios18>(tensor<fp16, [1, 1024]> x) {\n    bool f = const()[name = string(\"f\"), val = bool(false)];\n    bool ty = const()[name = string(\"ty\"), val = bool(true)];\n    tensor<fp16, [16, 1024]> w = const()[name = string(\"w\"), val = tensor<fp16, [16, 1024]>(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(64)))];\n    tensor<fp16, [1, 16]> product = matmul(transpose_x = f, transpose_y = ty, x = x, y = w)[name = string(\"product\")];\n  } -> (product);\n}\n",
+  "parameters": {
+    "columns": 16,
+    "container": "blob",
+    "pattern": "mask",
+    "reduction": 1024,
+    "rows": 1,
+    "transpose_y": true
+  },
+  "program_count": 1,
+  "program_descriptor": {
+    "command_size": 2208,
+    "constant_address": "0x30008280",
+    "kind": 4,
+    "resource_addresses": [
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0",
+      "0x0"
+    ],
+    "task_count": 2,
+    "task_section": {
+      "offset": 0,
+      "size": 600
+    },
+    "text_address": "0x30008000",
+    "text_words": 150,
+    "trailing_words": [
+      "0x30008000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000004",
+      "0x00000096",
+      "0x00000000",
+      "0x00000000",
+      "0x00000002",
+      "0x00000000",
+      "0xffffffff",
+      "0xffffffff",
+      "0x00000000",
+      "0x0000ffff",
+      "0x00000898",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000000",
+      "0x00000012",
+      "0x00000000",
+      "0x00000004",
+      "0x00000000",
+      "0x00000002",
+      "0x00000000",
+      "0x00000007",
+      "0x00000008",
+      "0x461c4000",
+      "0x00000000",
+      "0x00000009",
+      "0x00000008",
+      "0x00000000",
+      "0x00000000",
+      "0x6e69616d",
+      "0x00000000"
+    ]
+  },
+  "program_descriptor_words": [
+    {
+      "0x000": "0x00000004",
+      "0x004": "0x000008a0",
+      "0x008": "0x00000004",
+      "0x00c": "0x00000222",
+      "0x010": "0x30008000",
+      "0x020": "0x30008280",
+      "0x070": "0x30000000",
+      "0x080": "0x30004000",
+      "0x090": "0x30010000",
+      "0x810": "0x30008000",
+      "0x820": "0x00000004",
+      "0x824": "0x00000096",
+      "0x830": "0x00000002",
+      "0x838": "0xffffffff",
+      "0x83c": "0xffffffff",
+      "0x844": "0x0000ffff",
+      "0x848": "0x00000898",
+      "0x860": "0x00000012",
+      "0x868": "0x00000004",
+      "0x870": "0x00000002",
+      "0x878": "0x00000007",
+      "0x87c": "0x00000008",
+      "0x880": "0x461c4000",
+      "0x888": "0x00000009",
+      "0x88c": "0x00000008",
+      "0x898": "0x6e69616d"
+    }
+  ],
+  "programs": [
+    {
+      "command_size": 2208,
+      "constant_address": "0x30008280",
+      "kind": 4,
+      "resource_addresses": [
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0",
+        "0x0"
+      ],
+      "task_count": 2,
+      "task_section": {
+        "offset": 0,
+        "size": 600
+      },
+      "text_address": "0x30008000",
+      "text_words": 150,
+      "trailing_words": [
+        "0x30008000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000004",
+        "0x00000096",
+        "0x00000000",
+        "0x00000000",
+        "0x00000002",
+        "0x00000000",
+        "0xffffffff",
+        "0xffffffff",
+        "0x00000000",
+        "0x0000ffff",
+        "0x00000898",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00000012",
+        "0x00000000",
+        "0x00000004",
+        "0x00000000",
+        "0x00000002",
+        "0x00000000",
+        "0x00000007",
+        "0x00000008",
+        "0x461c4000",
+        "0x00000000",
+        "0x00000009",
+        "0x00000008",
+        "0x00000000",
+        "0x00000000",
+        "0x6e69616d",
+        "0x00000000"
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "source_commit": "3505b96",
+  "target": "h17",
+  "task_decode_errors": 0,
+  "task_descriptors": [
+    {
+      "blocks": {
+        "0x00000": {
+          "name": "common",
+          "words": {
+            "0x00004": "0x00000400",
+            "0x00008": "0x00000001",
+            "0x0000c": "0x00000001",
+            "0x00014": "0x00000400",
+            "0x00018": "0x00000001",
+            "0x0001c": "0x00000001",
+            "0x00030": "0x00014000",
+            "0x00034": "0x00000001",
+            "0x0003c": "0x10200000",
+            "0x00040": "0x00000000",
+            "0x0004c": "0x00200000"
+          }
+        },
+        "0x04100": {
+          "name": "l2",
+          "words": {
+            "0x04104": "0x00500172",
+            "0x04108": "0x00500130",
+            "0x04110": "0x00004000",
+            "0x04114": "0x00000100",
+            "0x04118": "0x00000100",
+            "0x0411c": "0x00000100",
+            "0x04120": "0x00000100",
+            "0x04148": "0x00500170",
+            "0x04150": "0x00000010"
+          }
+        },
+        "0x04900": {
+          "name": "ne",
+          "words": {
+            "0x04904": "0x00103c0c",
+            "0x04910": "0x00003c00"
+          }
+        },
+        "0x04d00": {
+          "name": "tile_dma_src",
+          "words": {
+            "0x04d00": "0x00000021",
+            "0x04d08": "0x000000ce",
+            "0x04d10": "0x00000000",
+            "0x04d14": "0x00000000",
+            "0x04d68": "0x01002031"
+          }
+        }
+      },
+      "header_words": [
+        "0x002d0000",
+        "0x00000000",
+        "0x00000068",
+        "0x00000000",
+        "0x00000068",
+        "0x00000000",
+        "0x00000000",
+        "0x00000001",
+        "0x00050001"
+      ],
+      "records": [
+        {
+          "address": "0x00004",
+          "count": 3,
+          "header": "0x00010001"
+        },
+        {
+          "address": "0x00014",
+          "count": 8,
+          "header": "0x93618005"
+        },
+        {
+          "address": "0x04d08",
+          "count": 1,
+          "header": "0x00001342"
+        },
+        {
+          "address": "0x04d68",
+          "count": 1,
+          "header": "0x0000135a"
+        },
+        {
+          "address": "0x04104",
+          "count": 2,
+          "header": "0x00009041"
+        },
+        {
+          "address": "0x04110",
+          "count": 7,
+          "header": "0xd0079044"
+        },
+        {
+          "address": "0x04904",
+          "count": 2,
+          "header": "0x80021241"
+        },
+        {
+          "address": "0x04d10",
+          "count": 2,
+          "header": "0x23809344"
+        },
+        {
+          "address": "0x04d00",
+          "count": 1,
+          "header": "0x22001340"
+        }
+      ],
+      "size_bytes": 180
+    },
+    {
+      "blocks": {
+        "0x00000": {
+          "name": "common",
+          "words": {
+            "0x00004": "0x00000001",
+            "0x00008": "0x00000001",
+            "0x0000c": "0x00000400",
+            "0x00014": "0x00000001",
+            "0x00018": "0x00000001",
+            "0x00034": "0x00000001",
+            "0x0003c": "0x10200004",
+            "0x00040": "0x00000000",
+            "0x0004c": "0x00200000"
+          }
+        },
+        "0x04100": {
+          "name": "l2",
+          "words": {
+            "0x04104": "0x00000120",
+            "0x04114": "0x00000010",
+            "0x04148": "0x0000014a",
+            "0x0414c": "0x00004000"
+          }
+        },
+        "0x04900": {
+          "name": "ne",
+          "words": {
+            "0x04900": "0x10000082",
+            "0x04904": "0x00103c00",
+            "0x04910": "0x00003c00"
+          }
+        },
+        "0x05100": {
+          "name": "tile_dma_dst",
+          "words": {
+            "0x05100": "0x01010021",
+            "0x05108": "0x00000000",
+            "0x0510c": "0x00000000",
+            "0x05138": "0x01302031"
+          }
+        },
+        "0x05500": {
+          "name": "kernel_dma_src",
+          "words": {
+            "0x05500": "0x000202c0",
+            "0x05510": "0x00000000",
+            "0x05514": "0x00000000",
+            "0x05520": "0x00010021",
+            "0x05524": "0x00010021",
+            "0x05528": "0x00010021",
+            "0x0552c": "0x00010021",
+            "0x05530": "0x00010021",
+            "0x05534": "0x00010021",
+            "0x05538": "0x00010021",
+            "0x0553c": "0x00010021",
+            "0x05540": "0x00010021",
+            "0x05544": "0x00010021",
+            "0x05548": "0x00010021",
+            "0x0554c": "0x00010021",
+            "0x05550": "0x00010021",
+            "0x05554": "0x00010021",
+            "0x05558": "0x00010021",
+            "0x0555c": "0x00010021",
+            "0x05564": "0x00000800",
+            "0x05568": "0x00001000",
+            "0x0556c": "0x00001800",
+            "0x05570": "0x00002000",
+            "0x05574": "0x00002800",
+            "0x05578": "0x00003000",
+            "0x0557c": "0x00003800",
+            "0x05580": "0x00004000",
+            "0x05584": "0x00004800",
+            "0x05588": "0x00005000",
+            "0x0558c": "0x00005800",
+            "0x05590": "0x00006000",
+            "0x05594": "0x00006800",
+            "0x05598": "0x00007000",
+            "0x0559c": "0x00007800",
+            "0x055a0": "0x00000800",
+            "0x055a4": "0x00000800",
+            "0x055a8": "0x00000800",
+            "0x055ac": "0x00000800",
+            "0x055b0": "0x00000800",
+            "0x055b4": "0x00000800",
+            "0x055b8": "0x00000800",
+            "0x055bc": "0x00000800",
+            "0x055c0": "0x00000800",
+            "0x055c4": "0x00000800",
+            "0x055c8": "0x00000800",
+            "0x055cc": "0x00000800",
+            "0x055d0": "0x00000800",
+            "0x055d4": "0x00000800",
+            "0x055d8": "0x00000800",
+            "0x055dc": "0x00000800"
+          }
+        },
+        "0x05900": {
+          "name": "cache_dma",
+          "words": {
+            "0x05900": "0x00000012",
+            "0x05904": "0x00a000a0",
+            "0x05908": "0x000100e0",
+            "0x05918": "0x00000000",
+            "0x05928": "0x007f0000",
+            "0x0592c": "0x20010701"
+          }
+        }
+      },
+      "header_words": [
+        "0x00620001",
+        "0x00000000",
+        "0x04000000",
+        "0x00000000",
+        "0x00fff860",
+        "0x00000000",
+        "0x00000000",
+        "0x00000000",
+        "0x00050009"
+      ],
+      "records": [
+        {
+          "address": "0x05500",
+          "count": 10,
+          "header": "0xffc01540"
+        },
+        {
+          "address": "0x05544",
+          "count": 7,
+          "header": "0x00031551"
+        },
+        {
+          "address": "0x05564",
+          "count": 31,
+          "header": "0x000f1559"
+        },
+        {
+          "address": "0x00004",
+          "count": 3,
+          "header": "0x00010001"
+        },
+        {
+          "address": "0x00014",
+          "count": 6,
+          "header": "0x93408005"
+        },
+        {
+          "address": "0x04104",
+          "count": 2,
+          "header": "0x80041041"
+        },
+        {
+          "address": "0x04148",
+          "count": 2,
+          "header": "0x00009052"
+        },
+        {
+          "address": "0x04900",
+          "count": 3,
+          "header": "0x80049240"
+        },
+        {
+          "address": "0x05138",
+          "count": 1,
+          "header": "0x0000144e"
+        },
+        {
+          "address": "0x05900",
+          "count": 6,
+          "header": "0x83119640"
+        },
+        {
+          "address": "0x05510",
+          "count": 2,
+          "header": "0x24009544"
+        },
+        {
+          "address": "0x05108",
+          "count": 2,
+          "header": "0x23009442"
+        },
+        {
+          "address": "0x05100",
+          "count": 1,
+          "header": "0x22001440"
+        }
+      ],
+      "size_bytes": 392
+    }
+  ],
+  "tensor_descriptors": [
+    {
+      "binding": 1,
+      "element_code": 5,
+      "shape": [
+        1,
+        1,
+        1,
+        1024
+      ],
+      "strides": [
+        2048,
+        2048,
+        2048,
+        2
+      ],
+      "total_bytes": 2048
+    },
+    {
+      "binding": 2,
+      "element_code": 5,
+      "shape": [
+        1,
+        1,
+        1,
+        16
+      ],
+      "strides": [
+        64,
+        64,
+        64,
+        2
+      ],
+      "total_bytes": 64
+    }
+  ],
+  "weights": {
+    "blob_offset": 64,
+    "container": "blob",
+    "file_sha256": "91a74930ff01f6f2fb969f12f3fc7b8d71e253dc3df56add28a3f8f7823d3a6d",
+    "payload_bytes": 32768,
+    "payload_sha256": "47bc629c108fb5fbf021474a936aafa29aab7506202065b1a7e1231b567b47f8",
+    "probe_driver_sha256": "f2a455d2e069194a70423b2cc8d9d488a86992c2968fea0793e9ada4255e49a1",
+    "shape": [
+      16,
+      1024
+    ],
+    "storage": "BLOBFILE",
+    "value": "probe pattern mask"
+  }
+}

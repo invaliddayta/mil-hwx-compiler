@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Mint H14 matmul oracles with known weights to prove Apple's H14 packing.
+"""Mint H14, H17 or H18 matmul oracles with known weights to prove Apple's packing.
 
 The shipped campaign in ``mint_oracles.py`` uses a uniform fp16 0.5 weight, so
 its constant-section hashes cannot tell one permutation from another. These
 probes give every weight element a distinct or positionally unique fp16 bit
 pattern, so the recorded hashes -- and, for sections no larger than 256 bytes,
-the decoded index/value table -- pin the H14 packing exactly. Every case name
-is prefixed ``h14mv_`` and only ``target=h14`` is minted.
+the decoded index/value table -- pin the packing exactly. Every case name is
+prefixed with its target (``h14mv_``, ``h17mv_``, ``h18mv_``). H17 and H18 put
+the packed weight in ``__KERN_0`` and leave the constant section zero.
 
 The Apple compiler in this harness takes the weight pointer as the mapped file
 base, so the 128-byte blob header of ``mint_oracles.blob`` occupies the first
@@ -16,13 +17,13 @@ why ``--verify`` can rebuild every recorded hash offline.
 Mint (research only; no HWX bytes are stored):
 
 ```sh
-python3 research/mint_h14_matvec_probes.py --host studio-host
+python3 research/mint_h14_matvec_probes.py --host studio-host [--target h17]
 ```
 
 Re-check the checked-in probe records against the packing model offline:
 
 ```sh
-python3 research/mint_h14_matvec_probes.py --verify
+python3 research/mint_h14_matvec_probes.py --verify [--target h17]
 ```
 """
 from __future__ import annotations
@@ -45,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mint_oracles as om  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-ORACLES = ROOT / "research/oracles/h14"
+TARGETS = ("h14", "h17", "h18")
 # The Apple compiler copies the weight file from byte 0, so the 128-byte blob
 # header occupies the first 64 halfwords of the constant section. A "logical"
 # halfword index counts from the start of the file: payload halfword ``i`` is
@@ -133,7 +134,7 @@ def packed_section(reduction: int, columns: int, source: bytes) -> bytes:
 
 
 def expected_section(record: dict) -> bytes:
-    """The constant section a probe record must carry, rebuilt offline."""
+    """The weight section a probe record must carry, rebuilt offline."""
     parameters = record["parameters"]
     reduction, columns = parameters["reduction"], parameters["columns"]
     data = payload(reduction, columns, parameters["pattern"])
@@ -141,7 +142,8 @@ def expected_section(record: dict) -> bytes:
     return packed_section(reduction, columns, contents[:len(data)])
 
 
-def probe(reduction: int, columns: int, rows: int, pattern: str) -> dict:
+def probe(reduction: int, columns: int, rows: int, pattern: str,
+          target: str = "h14") -> dict:
     """A ``transpose_y=true`` matmul whose [columns, reduction] weight carries
     a known pattern, which a uniform weight cannot distinguish."""
     x_kind = om.tensor_type((rows, reduction))
@@ -158,7 +160,7 @@ def probe(reduction: int, columns: int, rows: int, pattern: str) -> dict:
         f'{y_kind} product = matmul(transpose_x = f, transpose_y = ty, '
         'x = x, y = w)[name = string("product")];',
     ]
-    name = f"h14mv_{pattern}_m{rows}_k{reduction}_n{columns}"
+    name = f"{target}mv_{pattern}_m{rows}_k{reduction}_n{columns}"
     return om.case(name, "matvec_probe", {
         "rows": rows, "reduction": reduction, "columns": columns,
         "transpose_y": True, "pattern": pattern, "container": "blob",
@@ -173,28 +175,31 @@ def probe(reduction: int, columns: int, rows: int, pattern: str) -> dict:
     })
 
 
-def campaign() -> list[dict]:
+def campaign(target: str = "h14") -> list[dict]:
+    def make(reduction: int, columns: int, rows: int, pattern: str) -> dict:
+        return probe(reduction, columns, rows, pattern, target)
+
     cases = []
     # Sections no larger than 256 bytes: the record decodes every nonzero fp16
     # word, so the permutation is read out element by element.
     for reduction, columns in ((16, 16), (8, 16), (4, 16), (2, 16)):
-        cases.append(probe(reduction, columns, 1, "index"))
+        cases.append(make(reduction, columns, 1, "index"))
     # The shipped grid: whole-section SHA-256 over a varied pattern proves the
     # packing end to end for every (K, N) the parity encoder claims.
     for reduction in GRID_SIDES:
         for columns in GRID_SIDES:
-            cases.append(probe(reduction, columns, 1, "mask"))
+            cases.append(make(reduction, columns, 1, "mask"))
     # Row coverage: the packing must not depend on M.
     for rows in GRID_ROWS[1:]:
-        cases.append(probe(256, 256, rows, "mask"))
-    cases.append(probe(256, 1024, 64, "mask"))
-    cases.append(probe(1024, 256, 8, "mask"))
+        cases.append(make(256, 256, rows, "mask"))
+    cases.append(make(256, 1024, 64, "mask"))
+    cases.append(make(1024, 256, 8, "mask"))
     # An all-zero weight: the only nonzero section bytes come from the blob
     # header the compiler copies, which locates that block after packing.
     for reduction, columns in ((256, 32), (256, 64), (1024, 16), (128, 256),
                                (64, 512), (32, 1024)):
-        cases.append(probe(reduction, columns, 1, "zero"))
-        cases.append(probe(reduction, columns, 1, "mask"))
+        cases.append(make(reduction, columns, 1, "zero"))
+        cases.append(make(reduction, columns, 1, "mask"))
     # One nonzero halfword per case: its recorded destination pins the row
     # group, the interleave stride, and the plane order independently of any
     # hash agreement.
@@ -203,7 +208,7 @@ def campaign() -> list[dict]:
         for logical in (64, 65, 66, 79, 80, 95, 96, 127, 128, 129, 130, 255,
                         256, 257, 512, 1024, 2048, 4096, 8191):
             if logical - HEADER_HALFWORDS < reduction * columns:
-                cases.append(probe(reduction, columns, 1, f"onehot{logical}"))
+                cases.append(make(reduction, columns, 1, f"onehot{logical}"))
     unique: dict[str, dict] = {}
     for item in cases:
         previous = unique.setdefault(item["name"], item)
@@ -212,12 +217,13 @@ def campaign() -> list[dict]:
     return list(unique.values())
 
 
-def verify(pattern: str | None = None) -> int:
+def verify(pattern: str | None = None, target: str = "h14") -> int:
     """Rebuild every checked-in probe section from the packing model."""
+    oracles = ROOT / "research/oracles" / target
     records = [json.loads(path.read_text())
-               for path in sorted(ORACLES.glob("h14mv_*.json"))]
+               for path in sorted(oracles.glob(f"{target}mv_*.json"))]
     if not records:
-        raise SystemExit(f"no h14mv_* probe records under {ORACLES}")
+        raise SystemExit(f"no {target}mv_* probe records under {oracles}")
     checked = rejected = 0
     for record in records:
         if pattern and not fnmatch.fnmatch(record["case"], pattern):
@@ -225,7 +231,10 @@ def verify(pattern: str | None = None) -> int:
         if record.get("error") is not None:
             rejected += 1
             continue
-        section = record["constant_section"]
+        section = record["constant_section" if target == "h14"
+                         else "kernel_section"]
+        if target != "h14" and record["constant_section"]["nonzero_bytes"]:
+            raise SystemExit(f"{record['case']}: constant section is not zero")
         expected = expected_section(record)
         if len(expected) != section["size"]:
             raise SystemExit(f"{record['case']}: modelled {len(expected)} "
@@ -240,8 +249,8 @@ def verify(pattern: str | None = None) -> int:
         if sum(1 for byte in expected if byte) != section["nonzero_bytes"]:
             raise SystemExit(f"{record['case']}: nonzero byte count differs")
         checked += 1
-    print(f"H14 matvec probes: {checked} sections rebuilt byte-for-byte "
-          f"({rejected} Apple rejections)")
+    print(f"{target.upper()} matvec probes: {checked} sections rebuilt "
+          f"byte-for-byte ({rejected} Apple rejections)")
     return 0
 
 
@@ -249,7 +258,7 @@ def local_run(args: argparse.Namespace) -> int:
     tool = Path(args.oracle_tool)
     if platform.system() != "Darwin":
         raise SystemExit("--local requires macOS")
-    selected = [item for item in campaign()
+    selected = [item for item in campaign(args.target)
                 if not args.case or fnmatch.fnmatch(item["name"], args.case)]
     if args.list:
         for item in selected:
@@ -258,16 +267,16 @@ def local_run(args: argparse.Namespace) -> int:
     output = Path(args.output)
     decoded = rejected = 0
     for item in selected:
-        destination = output / "h14" / f"{item['name']}.json"
+        destination = output / args.target / f"{item['name']}.json"
         if destination.exists() and not args.force:
             existing = json.loads(destination.read_text())
             decoded += existing.get("error") is None
             rejected += existing.get("error") is not None
             continue
-        status = om.run_case(item, "h14", output, tool, args.source_commit)
+        status = om.run_case(item, args.target, output, tool, args.source_commit)
         decoded += status == "decoded"
         rejected += status == "rejected"
-        print(f"h14 {item['name']} {status}", flush=True)
+        print(f"{args.target} {item['name']} {status}", flush=True)
     print(f"SUMMARY cases={len(selected)} decoded={decoded} "
           f"rejected={rejected}")
     return 0
@@ -291,7 +300,8 @@ def remote_run(args: argparse.Namespace) -> int:
         command = ["python3", f"{root}/{script.name}", "--local",
                    "--oracle-tool", args.oracle_tool,
                    "--output", f"{root}/oracles",
-                   "--source-commit", args.source_commit]
+                   "--source-commit", args.source_commit,
+                   "--target", args.target]
         if args.case:
             command.extend(["--case", args.case])
         if args.force:
@@ -321,6 +331,7 @@ def parse_arguments() -> argparse.Namespace:
                       help="rebuild the checked-in probe sections offline")
     parser.add_argument("--oracle-tool", default=om.DEFAULT_TOOL)
     parser.add_argument("--output", default="research/oracles")
+    parser.add_argument("--target", choices=TARGETS, default="h14")
     parser.add_argument("--case")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--list", action="store_true")
@@ -331,6 +342,6 @@ def parse_arguments() -> argparse.Namespace:
 if __name__ == "__main__":
     arguments = parse_arguments()
     if arguments.verify:
-        raise SystemExit(verify(arguments.case))
+        raise SystemExit(verify(arguments.case, arguments.target))
     raise SystemExit(local_run(arguments) if arguments.local
                      else remote_run(arguments))

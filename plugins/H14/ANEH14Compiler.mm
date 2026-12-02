@@ -25,8 +25,9 @@ static BOOL reject(ANEDiagnosticEngine *diagnostics, NSString *message,
 }
 
 /// One decoded-oracle parity target. H14 covers every family this compiler
-/// encodes. H17 and H18 have templates only for the elementwise, unary and
-/// scalar-constant families, and emit HWX only: no runtime reads their ANEC.
+/// encodes. H17 and H18 have templates only for the elementwise, unary,
+/// scalar-constant and constant-weight matmul families, and emit HWX only:
+/// no runtime reads their ANEC.
 struct ParityTarget {
     ane::h14::Generation generation;
     HWXObjectArchitecture architecture;
@@ -803,11 +804,11 @@ static BOOL matvecGeometry(ANEGraphValue *x, ANEGraphValue *result,
     return YES;
 }
 
-/// Matches the matmul and linear operations whose two-task H14 streams are
-/// decoded word-for-word from Apple oracles, and resolves their weight to the
-/// [columns, reduction] row-major fp16 form the encoder packs.
-static BOOL matvecPlan(ANEGraphOperation *operation, NSURL *modelRoot,
-                       ANEDiagnosticEngine *diagnostics,
+/// Matches the matmul and linear operations whose two-task streams are
+/// decoded word-for-word from Apple oracles of `target`, and resolves their
+/// weight to the [columns, reduction] row-major fp16 form the encoder packs.
+static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
+                       NSURL *modelRoot, ANEDiagnosticEngine *diagnostics,
                        ane::h14::MatvecShape *shape,
                        NSData *__autoreleasing *weightsOut) {
     BOOL linear = [operation.operationName isEqualToString:@"linear"];
@@ -815,35 +816,39 @@ static BOOL matvecPlan(ANEGraphOperation *operation, NSURL *modelRoot,
     ANEGraphValue *y = linear ? operation.operands[@"weight"].value
                               : operation.operands[@"y"].value;
     if (linear && operation.operands[@"bias"])
-        return reject(diagnostics,
-            @"H14 emits one program per artifact, so a linear bias has no encoder",
-            operation, @"h14.linear-bias-unsupported");
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"%@ emits one program per artifact, so a linear bias has no encoder",
+            target.name], operation, code(target, @"linear-bias-unsupported"));
     if (!linear && (operation.arguments.count != 4 ||
                     !boolean(operation.arguments[@"transpose_x"], NO)))
-        return reject(diagnostics,
-            @"H14 matmul requires an explicit transpose_x = false, an explicit transpose_y, x, and y",
-            operation, @"h14.transpose-x-unsupported");
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"%@ matmul requires an explicit transpose_x = false, an explicit transpose_y, x, and y",
+            target.name], operation, code(target, @"transpose-x-unsupported"));
     BOOL transposeY = linear || boolean(operation.arguments[@"transpose_y"], YES);
     if (!linear && !transposeY &&
         !boolean(operation.arguments[@"transpose_y"], NO))
-        return reject(diagnostics, @"H14 matmul requires an explicit transpose_y flag",
-                      operation);
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"%@ matmul requires an explicit transpose_y flag", target.name],
+            operation, code(target, @"unsupported-program"));
     NSUInteger rows = 0, reduction = 0, columns = 0;
     if (!x || !y || constantValue(x) || !constantValue(y) ||
         (linear && operation.arguments.count != 2) ||
         !matvecGeometry(x, operation.results[0], &rows, &reduction, &columns) ||
         !tensor(y, transposeY ? @[@(columns), @(reduction)]
                               : @[@(reduction), @(columns)]))
-        return reject(diagnostics,
-            @"H14 matmul requires a runtime fp16 x, a constant rank-2 weight matching its transpose flag, and a matching output shape",
-            operation);
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"%@ matmul requires a runtime fp16 x, a constant rank-2 weight matching its transpose flag, and a matching output shape",
+            target.name], operation,
+            code(target, @"unsupported-program"));
     ane::h14::MatvecShape candidate{static_cast<std::uint32_t>(rows),
         static_cast<std::uint32_t>(reduction),
         static_cast<std::uint32_t>(columns)};
-    if (!ane::h14::supportsMatvecParity(candidate))
-        return reject(diagnostics,
-            @"H14 matmul supports only the decoded geometries: rows 1, 2, 8, or 64 with reduction and columns each 256, 512, or 1024; also rows 64 with (reduction, columns) (2048, 2048) or (4096, 2048)",
-            operation, @"h14.outside-parity-envelope");
+    if (!ane::h14::supportsMatvecParity(target.generation, candidate))
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"%@ matmul supports only the decoded geometries: rows 1, 2, 8, or 64 with reduction and columns each 256, 512, or 1024%@",
+            target.name, target.generation == ane::h14::Generation::H14
+                ? @"; also rows 64 with (reduction, columns) (2048, 2048) or (4096, 2048)"
+                : @""], operation, code(target, @"outside-parity-envelope"));
     NSUInteger count = reduction * columns;
     NSData *weights = [ANEBlobResolver loadConstantForOperation:y.producer
         expectedBytes:count * 2 modelRoot:modelRoot diagnostics:diagnostics];
@@ -1380,15 +1385,15 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         NSData *convBias = nil;
         H14ConvPlan convolution{};
         BOOL normalization = NO;
-        if (!h14 && (matvec || [name isEqualToString:@"conv"] ||
+        if (!h14 && ([name isEqualToString:@"conv"] ||
                      normEncoding(name, &normOperation)))
             return reject(diagnostics, [NSString stringWithFormat:
-                @"%@ has decoded templates only for elementwise, unary, and scalar-constant operations, not '%@'",
+                @"%@ has decoded templates only for elementwise, unary, scalar-constant, and constant-weight matmul operations, not '%@'",
                 target.name, name], operation,
                 code(target, @"outside-parity-envelope"));
         if (matvec) {
-            if (!matvecPlan(operation, modelRoot, diagnostics, &matvecShape,
-                            &matvecWeights)) return NO;
+            if (!matvecPlan(operation, target, modelRoot, diagnostics,
+                            &matvecShape, &matvecWeights)) return NO;
         } else if (convParityPlan(operation, &convolution)) {
             const std::uint32_t reduction = convolution.shape.input.channels /
                 convolution.shape.groups * convolution.shape.kernel *
@@ -1433,7 +1438,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                     static_cast<const std::uint8_t *>(convBias.bytes),
                     convBias.length)
                 : matvec
-                ? ane::h14::encodeMatvecParity(matvecShape,
+                ? ane::h14::encodeMatvecParity(target.generation, matvecShape,
                     static_cast<const std::uint8_t *>(matvecWeights.bytes),
                     matvecWeights.length)
                 : (normalization
@@ -1444,6 +1449,13 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                         : ane::h14::encodeElementwise(target.generation,
                             plan.binaryOperation, plan.shape, plan.operand,
                             plan.scalarConstant, plan.scalarBits)));
+            // H17/H18 matvec oracles name the output `product` and the input
+            // `x`, so the decoded stream puts the output on slot 6 and the
+            // input on 7. Swap them into the input-6/output-7 convention
+            // encodeHWX renumbers from; the kernel table stays on slot 8.
+            if (matvec && !h14)
+                program.taskStream =
+                    renumberSurfaceSlots(program.taskStream, {7, 6});
         } catch (const std::exception &exception) {
             return reject(diagnostics,
                 [NSString stringWithUTF8String:exception.what()], operation,

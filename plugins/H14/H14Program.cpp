@@ -63,6 +63,10 @@ struct OracleMatvecTemplate {
     std::uint32_t taskCount;
     std::uint32_t programRecordCount;
     std::uint32_t unresolvedDescriptorWord;
+    /// H17 and H18 move the packed weight into __KERN_0 and keep a zero
+    /// constant section of this size; zero on H14, whose constant section
+    /// holds the weight.
+    std::size_t zeroConstantBytes;
 };
 
 /// Which LUT layout a decoded normalization program's constant section holds.
@@ -115,6 +119,8 @@ struct OracleConvTemplate {
 #include "H17ElementwiseTemplates.inc"
 #include "H18ElementwiseTemplates.inc"
 #include "H14MatvecTemplates.inc"
+#include "H17MatvecTemplates.inc"
+#include "H18MatvecTemplates.inc"
 #include "H14ExpChainTemplates.inc"
 #include "H14NormTemplates.inc"
 #include "H14ConvTemplates.inc"
@@ -172,11 +178,20 @@ const OracleExpChainTemplate *expChainTemplate(std::uint32_t channels) {
     return nullptr;
 }
 
-const OracleMatvecTemplate *matvecTemplate(MatvecShape shape) {
-    for (const auto &candidate : kMatvecTasks)
-        if (candidate.rows == shape.rows &&
-            candidate.reduction == shape.reduction &&
-            candidate.columns == shape.columns) return &candidate;
+const OracleMatvecTemplate *matvecTemplate(Generation generation,
+                                           MatvecShape shape) {
+    auto find = [&](const auto &table) -> const OracleMatvecTemplate * {
+        for (const auto &candidate : table)
+            if (candidate.rows == shape.rows &&
+                candidate.reduction == shape.reduction &&
+                candidate.columns == shape.columns) return &candidate;
+        return nullptr;
+    };
+    switch (generation) {
+        case Generation::H14: return find(kH14MatvecTasks);
+        case Generation::H17: return find(kH17MatvecTasks);
+        case Generation::H18: return find(kH18MatvecTasks);
+    }
     return nullptr;
 }
 
@@ -592,8 +607,8 @@ Program encodeElementwise(Generation generation, UnaryOperation operation,
     return oracleProgram(*source, 1);
 }
 
-bool supportsMatvecParity(MatvecShape shape) {
-    return matvecTemplate(shape);
+bool supportsMatvecParity(Generation generation, MatvecShape shape) {
+    return matvecTemplate(generation, shape);
 }
 
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
@@ -636,17 +651,23 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
     return packed;
 }
 
-Program encodeMatvecParity(MatvecShape shape, const std::uint8_t *weights,
-                           std::size_t weightBytes) {
-    const auto *source = matvecTemplate(shape);
+Program encodeMatvecParity(Generation generation, MatvecShape shape,
+                           const std::uint8_t *weights, std::size_t weightBytes) {
+    const auto *source = matvecTemplate(generation, shape);
     if (!source)
-        throw std::invalid_argument(
-            "H14 matmul geometry is outside the decoded parity envelope");
+        throw std::invalid_argument(std::string(generationName(generation)) +
+            " matmul geometry is outside the decoded parity envelope");
     Program program = streamProgram(source->text, source->textWords,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
-    program.constants = packMatvecWeights(shape, weights, weightBytes);
+    auto packed = packMatvecWeights(shape, weights, weightBytes);
+    if (generation == Generation::H14) {
+        program.constants = std::move(packed);
+    } else {
+        program.constants.assign(source->zeroConstantBytes, 0);
+        program.kernelTable = std::move(packed);
+    }
     program.inputs = {matvecTensor(5, shape.rows, shape.reduction)};
     program.output = matvecTensor(4, shape.rows, shape.columns);
     return program;

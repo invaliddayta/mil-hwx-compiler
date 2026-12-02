@@ -2,6 +2,10 @@
 
 One entry per day the compiler changes. Newest first. Releases are tagged on GitHub.
 
+## 2026-12-02
+
+- Add constant-weight matmul and bias-free `linear` to the H17 (M5, A18) and H18 parity targets: the 36 geometries Apple's compiler accepted in the decoded campaign (rows 1, 2, 8 or 64; K and N each 256, 512 or 1024) emit Apple's two-task stream word for word, a 16 KiB zero constant section, and the packed weight in `__KERN_0` on slot 8, the same permutation the known-weight H14 probes prove. `transpose_y=false` and `linear` produce the same object as `transpose_y=true`. Surface slots follow the surface names by the name-order rule the elementwise naming probes show; no H17 matmul naming oracle exists. The `transpose_y=false` and `linear` forms rest on the H14 precedent: Apple refused both on H17 in the campaign. 125 known-weight probes per target (`h17mv_*`, `h18mv_*`, minted on macOS 26.6.2) prove the `__KERN_0` permutation byte for byte. Off-grid shapes refuse with `h17.outside-parity-envelope`, a biased linear with `h17.linear-bias-unsupported`. Byte parity only; no H17 matvec has run on a device.
+
 ## 2026-12-01
 
 - Add the H18G elementwise add program and biased linear: one `add` of same-shape fp16 tensors whose last dimension tiles by 256 emits one oracle 256-elementwise-add ANEP pack per (row, column tile) pair, with both operand vectors embedded one fp16 per 64-byte row (the elementwise surface pitch). A constant second operand embeds from the const blob (the bias-add form); a runtime second operand takes its tensor from --input after the first operand's bytes. A `linear` with a constant bias now lowers to a matvec pack plus an add-bias pack per tile: the add pack's first input is the matvec output recomputed with fp32 accumulation and the engine's round-half-away fp16 conversion, so the embedded operand equals what a live matvec run produces. Manifest programs gain `kind` (`matvec`, `add`, `add-bias`), per-program `runProg` for add packs (three surfaces, no kernel), and `addsBiasToProgram` linking an add pack to its matvec.
