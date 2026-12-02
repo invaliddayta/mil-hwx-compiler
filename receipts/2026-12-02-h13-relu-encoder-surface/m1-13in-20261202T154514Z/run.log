@@ -1,0 +1,21 @@
+host 13-inch-M1 boot 26f08840-433a-41a2-b820-f50f55d34cbb kernel 7.3.0-2-20261110.1-lab-ARCH
+160b92b55b505cc8f6d4a4d0b4c36011c4a1b7e46171934ec1377ba59bd6c0ee  relu_ab.py
+f87f05396775b17964be552d54bbe93de92b80853e1b1be0b4f78d5fa813dc46  tools/h13_reference.py
+835bc526b61ba620289faf8be915f09cebe0da4db900a0152664181410b26b3e  tools/h13_run_linux.py
+789f5df961cd62d19199539718cbf7b4c4ff6fed93b761358eb4d050f320fb11  research/h13_td.py
+f62235fe8f802040d33e958ac02190fad756b6d211da853e171d796db3f647a2  research/inspect_anec.py
+b7e367c48e8347b83196c289f70bc88a9fc27fc0742072780184295e33b5485c  probes/relu_1x1024x375.mil
+d3e7bf7ee05d8a876e527a99e57577b65b56592697c83acc37556b315ff85cb5  probes/relu_1x375x4096.mil
+faults-before 40
+{"package": "./out/new-1x1024x375", "mode": "warm", "programs": 1, "distinctPayloads": 1, "elements": 384000, "seed": 20261202, "inputSha256": "ed234048bcebd33cc8445fc964213a8da1f631b3ec576114000408d172e04478", "outputSha256": ["85941af003a4dd128c4e20849ec3fe09f9233e3bb181ae8416c1c04dbc171712"], "exact": true, "medianSeconds": 0.00023320900072576478}
+{"package": "./out/base-1x1024x375", "mode": "warm", "programs": 6000, "distinctPayloads": 1, "elements": 384000, "seed": 20261202, "inputSha256": "ed234048bcebd33cc8445fc964213a8da1f631b3ec576114000408d172e04478", "outputSha256": ["85941af003a4dd128c4e20849ec3fe09f9233e3bb181ae8416c1c04dbc171712"], "exact": true, "medianSeconds": 0.21180243799972231}
+{"package": "./out/new-1x1024x375", "mode": "warm", "programs": 1, "distinctPayloads": 1, "elements": 384000, "seed": 20261202, "inputSha256": "ed234048bcebd33cc8445fc964213a8da1f631b3ec576114000408d172e04478", "outputSha256": ["85941af003a4dd128c4e20849ec3fe09f9233e3bb181ae8416c1c04dbc171712"], "exact": true, "medianSeconds": 0.00024912600019888487}
+{"package": "./out/new-1x1024x375", "mode": "cold", "programs": 1, "distinctPayloads": 1, "elements": 384000, "seed": 20261202, "inputSha256": "ed234048bcebd33cc8445fc964213a8da1f631b3ec576114000408d172e04478", "outputSha256": ["85941af003a4dd128c4e20849ec3fe09f9233e3bb181ae8416c1c04dbc171712"], "exact": true, "medianSeconds": 0.000656919999528327}
+{"package": "./out/base-1x1024x375", "mode": "cold", "programs": 6000, "distinctPayloads": 1, "elements": 384000, "seed": 20261202, "inputSha256": "ed234048bcebd33cc8445fc964213a8da1f631b3ec576114000408d172e04478", "outputSha256": ["85941af003a4dd128c4e20849ec3fe09f9233e3bb181ae8416c1c04dbc171712"], "exact": true, "medianSeconds": 0.934190097001192}
+{"package": "./out/new-1x375x4096", "mode": "warm", "programs": 1, "distinctPayloads": 1, "elements": 1536000, "seed": 20261202, "inputSha256": "002046bde6eeebc41051d22762e9b6d6b88200d4eb7adced7866c2884c65d573", "outputSha256": ["e15d068b8dee8a2350e2de9897ece9897f58da26cdb4c36d73b2c458e5287e45"], "exact": true, "medianSeconds": 0.000620794999122154}
+{"package": "./out/base-1x375x4096", "mode": "warm", "programs": 24000, "distinctPayloads": 1, "elements": 1536000, "seed": 20261202, "inputSha256": "002046bde6eeebc41051d22762e9b6d6b88200d4eb7adced7866c2884c65d573", "outputSha256": ["e15d068b8dee8a2350e2de9897ece9897f58da26cdb4c36d73b2c458e5287e45"], "exact": true, "medianSeconds": 0.7685512610005389}
+{"package": "./out/new-1x375x4096", "mode": "warm", "programs": 1, "distinctPayloads": 1, "elements": 1536000, "seed": 20261202, "inputSha256": "002046bde6eeebc41051d22762e9b6d6b88200d4eb7adced7866c2884c65d573", "outputSha256": ["e15d068b8dee8a2350e2de9897ece9897f58da26cdb4c36d73b2c458e5287e45"], "exact": true, "medianSeconds": 0.0006119610006862786}
+{"package": "./out/new-1x375x4096", "mode": "cold", "programs": 1, "distinctPayloads": 1, "elements": 1536000, "seed": 20261202, "inputSha256": "002046bde6eeebc41051d22762e9b6d6b88200d4eb7adced7866c2884c65d573", "outputSha256": ["e15d068b8dee8a2350e2de9897ece9897f58da26cdb4c36d73b2c458e5287e45"], "exact": true, "medianSeconds": 0.0016467579989694059}
+{"package": "./out/base-1x375x4096", "mode": "cold", "programs": 24000, "distinctPayloads": 1, "elements": 1536000, "seed": 20261202, "inputSha256": "002046bde6eeebc41051d22762e9b6d6b88200d4eb7adced7866c2884c65d573", "outputSha256": ["e15d068b8dee8a2350e2de9897ece9897f58da26cdb4c36d73b2c458e5287e45"], "exact": true, "medianSeconds": 3.878872012001011}
+faults-after 40
+DONE results-20261202T154514Z

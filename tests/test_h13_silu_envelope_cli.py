@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import subprocess
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -58,6 +59,24 @@ with tempfile.TemporaryDirectory(prefix="mil-hwx-h13-silu-envelope-") as directo
         program = manifest["programs"][0]
         assert program["operation"] == "gelu"
         assert program["encoder"] == "h13-oracle-parity"
+    # Derived relu rows: relu at the encoder surfaces rides the same spell as
+    # max(x, 0), so the constant section must hold the scalar-maximum clamp
+    # (lower bound 0, upper +inf, both slopes 1). An all-zero section, the
+    # 504-byte relu spell's constants, would clamp every output to 0.
+    for shape in ("[1, 1024, 375]", "[1, 375, 4096]"):
+        manifest = compile_source(root, f"relu-{shape}", source("relu", shape))
+        assert len(manifest["programs"]) == 1, manifest["programs"]
+        program = manifest["programs"][0]
+        assert program["operation"] == "relu"
+        assert program["encoder"] == "h13-oracle-parity"
+        anec = (root / f"relu-{shape}" / program["file"]).read_bytes()
+        start = 4096 + program["constantOffset"]
+        halves = struct.unpack_from("<43H", anec, start)
+        expected = [0] * 43
+        expected[1] = expected[3] = 0x7C00
+        expected[37] = expected[39] = 0x3C00
+        expected[41], expected[42] = 0x0040, 0x0001
+        assert list(halves) == expected, [hex(value) for value in halves]
     compile_source(root, "silu-128", source("silu", "[1, 128, 1, 1]"),
                    expected_code="h13.unary-outside-envelope")
     compile_source(root, "gelu-128", source("gelu", "[1, 128, 1, 1]"),

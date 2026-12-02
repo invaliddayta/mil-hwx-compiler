@@ -1023,7 +1023,9 @@ Program encodeElementwise(UnaryOperation operation, ElementwiseShape shape) {
     Program program;
     program.taskSurfaceChannels = {5, 4, 6, 7};
     program.task = taskBytesFor(encoder->words, encoder->wordCount);
-    program.constants = unaryConstants(operation, encoder->constantBytes);
+    program.constants = operation == UnaryOperation::Relu
+        ? scalarConstants(BinaryOperation::Maximum, 0x0000, encoder->constantBytes, 0)
+        : unaryConstants(operation, encoder->constantBytes);
     program.inputs = {elementwiseTensor(5, shape)};
     program.output = elementwiseTensor(4, shape);
     program.firstTaskBytes = encoder->firstTaskBytes;

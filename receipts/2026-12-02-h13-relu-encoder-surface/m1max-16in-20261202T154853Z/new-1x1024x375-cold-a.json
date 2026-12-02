@@ -1,0 +1,21 @@
+{
+  "package": "./out/new-1x1024x375",
+  "mode": "cold",
+  "programs": 1,
+  "distinctPayloads": 1,
+  "elements": 384000,
+  "seed": 20261202,
+  "inputSha256": "ed234048bcebd33cc8445fc964213a8da1f631b3ec576114000408d172e04478",
+  "outputSha256": [
+    "85941af003a4dd128c4e20849ec3fe09f9233e3bb181ae8416c1c04dbc171712"
+  ],
+  "exact": true,
+  "passSeconds": [
+    0.0009772129997145385,
+    0.0009092959999179584,
+    0.0010432549997858587,
+    0.0008817119996820111,
+    0.0008272959994428675
+  ],
+  "medianSeconds": 0.0009092959999179584
+}

@@ -81,4 +81,9 @@ static constexpr OracleUnaryTask kEncoderUnaryTasks[] = {
     // with a capture row.
     {UnaryOperation::Gelu, {1, 1024, 375}, kEncoderUnaryTask1, std::size(kEncoderUnaryTask1), 628, 1, 640, 128, 0},  // derived: unary_gelu_1x1024x375
     {UnaryOperation::Gelu, {1, 375, 4096}, kEncoderUnaryTask0, std::size(kEncoderUnaryTask0), 628, 1, 640, 128, 0},  // derived: unary_gelu_1x375x4096
+    // Derived relu rows: the c64/c512 scalar maximum carries the same
+    // byte-identical spell, so relu rides it as max(x, 0) through the
+    // constant section (encodeElementwise), not the 504-byte relu spell.
+    {UnaryOperation::Relu, {1, 1024, 375}, kEncoderUnaryTask1, std::size(kEncoderUnaryTask1), 628, 1, 640, 128, 0},  // derived: relu as maximum(x, 0) at 1x1024x375
+    {UnaryOperation::Relu, {1, 375, 4096}, kEncoderUnaryTask0, std::size(kEncoderUnaryTask0), 628, 1, 640, 128, 0},  // derived: relu as maximum(x, 0) at 1x375x4096
 };
