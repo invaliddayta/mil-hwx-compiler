@@ -137,8 +137,7 @@ static ANEScheduledRegionPlan *onlineAttentionPlan(
     NSSet<NSString *> *graphOutputs) {
     if (valueMatmul.kind != ANEOperationKindMatmul) return nil;
     ANEOperationNode *probabilities = singleInputNamed(valueMatmul, @"mul");
-    if (!probabilities || probabilities.users.count != 1 ||
-        [graphOutputs containsObject:probabilities.identifier]) return nil;
+    if (!probabilities) return nil;
     ANEOperationNode *exponential = singleInputNamed(probabilities, @"exp");
     ANEOperationNode *inverse = singleInputNamed(probabilities, @"reciprocal");
     ANEOperationNode *sum = inverse ? singleInputNamed(inverse, @"reduce_sum") : nil;
@@ -166,6 +165,14 @@ static ANEScheduledRegionPlan *onlineAttentionPlan(
         probabilities, valueMatmul,
     ];
     if (!allFP16(nodes)) return nil;
+    // The plan elides every surface but the output; none may be read elsewhere.
+    NSSet<ANEOperationNode *> *members = [NSSet setWithArray:nodes];
+    for (ANEOperationNode *node in nodes) {
+        if (node == valueMatmul) continue;
+        if ([graphOutputs containsObject:node.identifier]) return nil;
+        for (ANEOperationNode *user in node.users)
+            if (![members containsObject:user]) return nil;
+    }
     NSArray<NSNumber *> *indexes = taskIndexes(nodes, tasksByNode);
     NSString *region = indexes ? commonRegion(indexes, tasks) : nil;
     if (!region) return nil;

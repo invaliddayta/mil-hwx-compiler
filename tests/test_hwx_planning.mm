@@ -400,6 +400,34 @@ static void testAttentionIsRecognizedFromPrimitiveEdges(void) {
                @"online plan contains no workload-named stage");
 }
 
+// The online plan elides every intermediate surface it covers. When an
+// intermediate also feeds a node outside the plan, eliding it would leave
+// that consumer without storage, so no online plan may form.
+static void testEscapingAttentionIntermediateRejectsOnlinePlan(void) {
+    NSString *source = [NSString stringWithContentsOfFile:
+        @"tests/fixtures/attention.mil" encoding:NSUTF8StringEncoding error:nil];
+    source = [source stringByReplacingOccurrencesOfString:
+        @"    fp16 scale = const()"
+        withString:@"    tensor<fp16, [1, 4, 64, 64]> leak = relu(x = scores)"
+                    "[name = string(\"leak\")];\n    fp16 scale = const()"];
+    source = [source stringByReplacingOccurrencesOfString:
+        @"transpose(perm = po, x = context)"
+        withString:@"transpose(perm = po, x = mixed)"];
+    source = [source stringByReplacingOccurrencesOfString:
+        @"    tensor<int32, [4]> po = const()"
+        withString:@"    tensor<fp16, [1, 4, 64, 64]> mixed = add(x = context, y = leak)"
+                    "[name = string(\"mixed\")];\n    tensor<int32, [4]> po = const()"];
+    ANEDiagnosticEngine *diagnostics = [[ANEDiagnosticEngine alloc] init];
+    ANEOperationGraph *operations = graphFromSource(source, diagnostics);
+    ANEScheduledGraph *scheduled = operations ? [ANETaskScheduler
+        scheduleGraph:operations target:[H16GTarget currentTarget]
+        diagnostics:diagnostics] : nil;
+    expect(scheduled != nil, @"attention with an escaping score schedules");
+    expect(planWithTopology(scheduled,
+               ANEScheduledTopologyOnlineReduction) == nil,
+           @"an intermediate read outside the plan rejects the online plan");
+}
+
 static NSString *affineScanSource(BOOL exposeIntermediate) {
     NSString *returns = exposeIntermediate ? @"s0, y" : @"y";
     return [NSString stringWithFormat:
@@ -523,6 +551,7 @@ int main(void) {
         testCarriedSurfaceBlocksOverlappingReuse();
         testMatmulGELUFormsOneStructuralPlan();
         testAttentionIsRecognizedFromPrimitiveEdges();
+        testEscapingAttentionIntermediateRejectsOnlinePlan();
         testAffineTransitionsFormAssociativeScan();
         testEscapingAffineStateRejectsScanPlan();
         testComposedPlansRejectInvalidForms();
