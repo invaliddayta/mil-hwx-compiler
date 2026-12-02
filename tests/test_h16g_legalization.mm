@@ -87,8 +87,8 @@ static void testW8A8ModesComeFromEdges(void) {
     NSUInteger folded = 0;
     for (ANEOperationNode *node in graph.nodes)
         if (node.foldedIntoNumericBoundary) folded++;
-    expect(folded == 10,
-           @"four weight dequants and three activation Q/DQ pairs are folded");
+    expect(folded == 6,
+           @"the three activation Q/DQ pairs fold into conv boundaries (weight dequants ride weight-packing)");
 }
 
 static void testAttentionHasNoWorkloadMode(void) {
