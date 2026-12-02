@@ -995,6 +995,61 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
     return writePackage(directory, @"H18G", manifest, payloads, programs, error);
 }
 
+/// H18G lowers one unary elu whose flattened fp16 element count fits the
+/// LUT pack's input surface ahead of its embedded task copy. The emitted
+/// pack is the oracle elu task with the ne-block descriptor write emitted
+/// under H18G's own 0x49xx opcode (0x80021240 -> reg 0x4900) and the kern
+/// records bound to endpoint 0x44. This encoding also AbortTQ'd on the m6
+/// (T8152), the 7th identical candidate: the head block and the preamble
+/// parameter table are the open defect, so compileH18G emits it only under
+/// MIL_HWXC_H18G_EXPERIMENTAL_ELU=1.
+static BOOL compileH18GLut(ANEGraphFunction *function, ANEGraphOperation *op,
+                           NSArray<ANEGraphOperation *> *operations,
+                           NSData *input, NSURL *directory,
+                           ANEDiagnosticEngine *diagnostics, NSError **error) {
+    using namespace ane::h18g;
+    ANEGraphValue *x = op.operands[@"x"].value;
+    float alpha = 0.0f;
+    if (operations.count != 1 || op.arguments.count != 2 ||
+        !fp32Attribute(op.arguments[@"alpha"], &alpha) || alpha != 1.0f ||
+        function.inputs.count != 1 || x != function.inputs[0])
+        return reject(diagnostics,
+            @"H18G lowers one fp16 elu of a runtime input with alpha 1.0",
+                      op, @"h18g.unsupported-program");
+    if (!fp16Tensor(x) || !fp16Tensor(op.results[0]) ||
+        ![x.type.shape isEqualToArray:op.results[0].type.shape])
+        return reject(diagnostics, @"H18G elu requires same-shape fp16 tensors",
+                      op, @"h18g.unsupported-program");
+    NSUInteger elements = 1;
+    for (NSNumber *dim in x.type.shape)
+        elements *= dim.unsignedIntegerValue;
+    if (!elements || elements > detail::lutSurfaceCopy / rowPitch)
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"H18G elu fits at most %lu elements per program",
+            (unsigned long)(detail::lutSurfaceCopy / rowPitch)],
+                      op, @"h18g.unsupported-program");
+    if (input.length != elements * 2)
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"H18G elu requires %lu input bytes (fp16 little-endian)",
+            (unsigned long)(elements * 2)], op, @"h18g.invalid-input");
+    NSMutableData *pack = [NSMutableData dataWithLength:lutPackBytes];
+    encodeLut(static_cast<uint8_t *>(pack.mutableBytes),
+              static_cast<const uint8_t *>(input.bytes), elements);
+    NSArray<NSDictionary *> *programs = @[@{
+        @"file": @"program-0.anep", @"kind": @"elu",
+        @"inputByteOffset": @0, @"elements": @(elements),
+        @"bytes": @(lutPackBytes), @"taskDescriptors": @(1),
+        @"runProg": @{@"bufs": @(bufs), @"text": @(lutText),
+                      @"text_const": @(textConst), @"kern": @(lutKern),
+                      @"kern_slot": @(kernSlot)},
+    }];
+    NSDictionary *manifest = @{
+        @"schema": @"mil-hwxc.h18g-anep-package.v1", @"target": @"H18G",
+        @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": programs,
+    };
+    return writePackage(directory, @"H18G", manifest, @[pack], programs, error);
+}
+
 /// H18G lowers one matmul, one same-shape add, or one linear (biased or not)
 /// whose working width is the proven 256. Each (row, column tile) pair emits one
 /// ANEP pack that is byte-for-byte the device-proven 256 matvec program for the
@@ -1010,6 +1065,16 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     const BOOL isAdd = [op.operationName isEqualToString:@"add"];
     if (isAdd) return compileH18GAdd(function, op, operations, input, modelRoot,
                                    directory, diagnostics, error);
+    if ([op.operationName isEqualToString:@"elu"]) {
+        const char *experimental = std::getenv("MIL_HWXC_H18G_EXPERIMENTAL_ELU");
+        if (!experimental || std::strcmp(experimental, "1") != 0)
+            return reject(diagnostics,
+                @"H18G elu is not supported: its LUT pack aborts the task queue on T8152 "
+                @"(set MIL_HWXC_H18G_EXPERIMENTAL_ELU=1 to emit it for device bring-up)",
+                op, @"h18g.unsupported-program");
+        return compileH18GLut(function, op, operations, input, directory,
+                              diagnostics, error);
+    }
     ANEGraphValue *x = op.operands[@"x"].value;
     const BOOL linear = [op.operationName isEqualToString:@"linear"];
     ANEGraphValue *weights = linear ? op.operands[@"weight"].value : op.operands[@"y"].value;

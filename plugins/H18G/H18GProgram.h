@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "H18GAdd.inc"
+#include "H18GLut.inc"
 
 namespace ane::h18g {
 
@@ -238,6 +239,108 @@ inline void encodeAdd(std::uint8_t *out, const std::uint8_t *a,
                {6, inputBuffer, 7, inputBuffer2, 8, outputBuffer});
     std::memcpy(out + addOffsets(4), addProcedure, sizeof(addProcedure));
     std::memcpy(out + addOffsets(5), addTdprop, sizeof(addTdprop));
+}
+
+// The unary-LUT program (elu-class): same six-section skeleton as the add
+// pack, buffers 4 (out) and 5 (in), and the task stream emitted with the
+// H18G-native retargets for the ne-block descriptor write and the kern
+// endpoint.
+//
+// The H18 oracle stream writes the LUT descriptor with a 0x80049240-class
+// record (write-class header: low16 = (reg/4) | 0x8000, target reg 0x4900)
+// and binds its kern records to endpoints 0x8b/0x8e. Six repack candidates
+// built on that encoding AbortTQ'd identically on the m6 (T8152). H18G
+// writes the 0x49xx block under opcode 0x8002 (the matvec peScatter =
+// 0x80021242 -> reg 0x4908) and binds kern records to endpoint 0x44, so this
+// emitter writes 0x80021240 (op8002, reg 0x4900) plus kern/hdr-descriptor
+// endpoints 0x44. That pack AbortTQ'd the same way on the m6 (the 7th
+// candidate): the head block and the preamble parameter table are the open
+// defect, and the compiler emits this pack only behind
+// MIL_HWXC_H18G_EXPERIMENTAL_ELU=1.
+namespace detail {
+
+inline constexpr std::size_t lutIoCount = 2;
+inline constexpr std::size_t lutHeaderBytes =
+    (1 + sectionIds.size() + lutIoCount) * recordBytes;
+inline constexpr std::array<std::size_t, sectionIds.size()> lutSectionBytes{
+    sizeof(lutGeneric), sizeof(lutConst), sizeof(lutStream), sizeof(lutOperation),
+    sizeof(lutProcedure), sizeof(lutTdprop),
+};
+constexpr std::size_t lutOffsets(std::size_t index) {
+    std::size_t offset = lutHeaderBytes;
+    for (std::size_t i = 0; i < index; ++i)
+        offset += aligned(lutSectionBytes[i]);
+    return offset;
+}
+inline constexpr std::size_t lutPayload0 = lutOffsets(sectionIds.size());
+inline constexpr std::size_t lutSurfaceBytes = 0x8000;
+// The input surface embeds a second verbatim copy of the task stream at this
+// offset; input rows live before it at the 64-byte elementwise pitch.
+inline constexpr std::size_t lutSurfaceCopy = 0x43e0;
+
+// lutStream word indices carrying the retargeted records (the 16-byte stream
+// header occupies words 0-3; the task starts at word 4).
+inline constexpr std::size_t lutStreamHdrDesc = 15;   // 0x0000958b
+inline constexpr std::size_t lutStreamWrite = 47;     // 0x80049240
+inline constexpr std::size_t lutStreamKern = 61;      // 0x2400958e
+// The same records inside the surface-embedded copy at +0x43e0 (word indices
+// into the full lutSurface array).
+inline constexpr std::size_t lutCopyHdrDesc = 0x1103;
+inline constexpr std::size_t lutCopyWrite = 0x1123;
+inline constexpr std::size_t lutCopyKern = 0x1131;
+
+// H18G write-class header for the ne-block LUT descriptor at reg 0x4900
+// under the arch's own 0x49xx opcode (0x8002, same family as peScatter).
+inline constexpr std::uint32_t lutNeWrite = 0x80020000 | (0x4900 / 4);
+inline constexpr std::uint32_t lutKernRecord = 0x24009544;
+inline constexpr std::uint32_t lutKernHdrDesc = 0x00009544;
+
+} // namespace detail
+
+inline constexpr std::size_t lutPackBytes =
+    detail::lutPayload0 + detail::lutSurfaceBytes + sizeof(lutPackTail);
+inline constexpr std::uint32_t lutText = 0x30010000;
+inline constexpr std::uint32_t lutKern = 0x30018000;
+
+// Emits the elu program. `input` is `elements` little-endian fp16 values
+// written at the 64-byte elementwise pitch over the oracle surface's input
+// rows; elements may not exceed the rows ahead of the embedded task copy
+// (0x43e0 / 64 = 271).
+inline void encodeLut(std::uint8_t *out, const std::uint8_t *input,
+                      std::size_t elements) {
+    using namespace detail;
+    writeWords(out, {0x50454e41, 1, sectionIds.size(), lutIoCount,
+                     static_cast<std::uint32_t>(lutPackBytes)});
+    auto *record = out + recordBytes;
+    for (std::size_t i = 0; i < sectionIds.size(); ++i, record += recordBytes) {
+        put32(record, sectionIds[i]);
+        put32(record + 8, lutSectionBytes[i]);
+        put32(record + 16, lutOffsets(i));
+    }
+    writeWords(record, {inputBuffer, 0, lutSurfaceBytes, 0,
+                        static_cast<std::uint32_t>(lutPayload0), 0,
+                        lutSurfaceBytes, 0});
+    writeWords(record + recordBytes, {outputBuffer, 1, lutSurfaceBytes});
+    std::memcpy(out + lutOffsets(0), lutGeneric, sizeof(lutGeneric));
+    std::memcpy(out + lutOffsets(1), lutConst, sizeof(lutConst));
+    auto *stream = out + lutOffsets(2);
+    std::memcpy(stream, lutStream, sizeof(lutStream));
+    put32(stream + lutStreamHdrDesc * 4, lutKernHdrDesc);
+    put32(stream + lutStreamWrite * 4, lutNeWrite);
+    put32(stream + lutStreamKern * 4, lutKernRecord);
+    std::memcpy(out + lutOffsets(3), lutOperation, sizeof(lutOperation));
+    std::memcpy(out + lutOffsets(4), lutProcedure, sizeof(lutProcedure));
+    std::memcpy(out + lutOffsets(5), lutTdprop, sizeof(lutTdprop));
+
+    auto *surface = out + lutPayload0;
+    std::memcpy(surface, lutSurface, sizeof(lutSurface));
+    for (std::size_t i = 0; i < elements && i * rowPitch < lutSurfaceCopy; ++i)
+        std::memcpy(surface + i * rowPitch, input + i * 2, 2);
+    put32(surface + lutCopyHdrDesc * 4, lutKernHdrDesc);
+    put32(surface + lutCopyWrite * 4, lutNeWrite);
+    put32(surface + lutCopyKern * 4, lutKernRecord);
+    std::memcpy(out + lutPayload0 + lutSurfaceBytes, lutPackTail,
+                sizeof(lutPackTail));
 }
 
 } // namespace ane::h18g

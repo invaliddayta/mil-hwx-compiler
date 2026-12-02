@@ -308,6 +308,7 @@ test-h18g-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h18g_parity.py $(BUILD)/mil-hwxc
 	python3 tests/test_h18g_tiles.py $(BUILD)/mil-hwxc
 	python3 tests/test_h18g_add.py $(BUILD)/mil-hwxc
+	python3 tests/test_h18g_lut.py $(BUILD)/mil-hwxc
 
 $(BUILD)/test_h13_encoding: plugins/H13/H13Program.cpp tests/test_h13_encoding.cpp plugins/H13/H13Program.h | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $(filter %.cpp,$^) -o $@
