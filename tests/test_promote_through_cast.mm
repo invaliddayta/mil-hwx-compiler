@@ -279,6 +279,30 @@ static void testDecodedCastUntouched(void) {
            @"fp16 -> bool cast is left alone");
 }
 
+// Two entry casts feeding one interior op form one integer region; the
+// region must close and promote as a whole.
+static void testTwoEntryRegionPromoted(void) {
+    ANEOperationGraph *graph = importGraph(
+        @"program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n"
+        @"  func main<ios18>(tensor<fp16, [1, 64]> x, tensor<fp16, [1, 64]> z) {\n"
+        @"    tensor<int32, [1, 64]> a = cast(x = x, dtype = string(\"int32\"))[name = string(\"a\")];\n"
+        @"    tensor<int32, [1, 64]> b = cast(x = z, dtype = string(\"int32\"))[name = string(\"b\")];\n"
+        @"    tensor<int32, [1, 64]> s = add(x = a, y = b)[name = string(\"s\")];\n"
+        @"    tensor<fp16, [1, 64]> y = cast(x = s, dtype = string(\"fp16\"))[name = string(\"y\")];\n"
+        @"  } -> (y);\n}\n");
+    expect(graph && runPass(graph), @"pass runs on a two-entry region");
+    expect(node(graph, @"a").outputType.elementType == ANEElementTypeFP32 &&
+           node(graph, @"b").outputType.elementType == ANEElementTypeFP32,
+           @"both entry casts of one region promote to fp32");
+    ANEOperationNode *sum = node(graph, @"s");
+    expect(sum.outputType.elementType == ANEElementTypeFP32,
+           @"interior add fed by two entries is retargeted to fp32");
+    expect(sum.inputs.count == 2 &&
+           sum.inputs[0].outputType.elementType == ANEElementTypeFP32 &&
+           sum.inputs[1].outputType.elementType == ANEElementTypeFP32,
+           @"interior add reads both promoted entries");
+}
+
 int main(void) {
     testLengthChainPromoted();
     testFp32EntrySpliced();
@@ -291,6 +315,7 @@ int main(void) {
     testInteriorIntCastRefused();
     testIntReturnRefused();
     testDecodedCastUntouched();
+    testTwoEntryRegionPromoted();
     if (failures) {
         fprintf(stderr, "promote-through-cast: %d failure(s)\n", failures);
         return 1;

@@ -161,9 +161,10 @@ static void rebuildEdges(ANEOperationGraph *graph,
     }
 }
 
-// Regions are discovered globally: a BFS from every entry cast unions shared
-// membership. Dirty regions are dropped by the caller and left for the
-// legalizer's named refusal.
+// Regions are discovered globally: a walk from every entry cast follows
+// integer edges both down (users) and up (interior operands), so entries
+// that share an interior op join one region. Dirty regions are dropped by
+// the caller and left for the legalizer's named refusal.
 static NSArray<PromoteRegion *> *discoverRegions(ANEOperationGraph *graph) {
     NSSet<NSString *> *outputs = [NSSet setWithArray:graph.outputValueNames];
     NSMutableArray<ANEOperationNode *> *entries = [NSMutableArray array];
@@ -172,7 +173,7 @@ static NSArray<PromoteRegion *> *discoverRegions(ANEOperationGraph *graph) {
             isIntegerElement(node.outputType.elementType) &&
             isFloatElement(castSourceType(graph, node)))
             [entries addObject:node];
-
+    NSSet<ANEOperationNode *> *entrySet = [NSSet setWithArray:entries];
     NSMutableSet<ANEOperationNode *> *claimedEntries = [NSMutableSet set];
     NSMutableArray<PromoteRegion *> *regions = [NSMutableArray array];
     for (ANEOperationNode *entry in entries) {
@@ -185,6 +186,21 @@ static NSArray<PromoteRegion *> *discoverRegions(ANEOperationGraph *graph) {
         while (worklist.count) {
             ANEOperationNode *node = worklist.lastObject;
             [worklist removeLastObject];
+            if (![region.entries containsObject:node]) {
+                for (ANEOperationNode *input in node.inputs) {
+                    if ([region contains:input]) continue;
+                    if ([entrySet containsObject:input]) {
+                        [region.entries addObject:input];
+                        [claimedEntries addObject:input];
+                        [worklist addObject:input];
+                    } else if (input.kind != ANEOperationKindConstant &&
+                               isIntegerElement(input.outputType.elementType) &&
+                               isPromotableName(input.operationName)) {
+                        [region.interiors addObject:input];
+                        [worklist addObject:input];
+                    }
+                }
+            }
             if ([outputs containsObject:node.identifier]) {
                 // An integer value returned from the function is a surface;
                 // promoting it would change the package boundary.
