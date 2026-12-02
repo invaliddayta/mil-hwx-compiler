@@ -62,7 +62,11 @@ binary-only. At the encoder surfaces `{1,1024,375}` and `{1,375,4096}`
 (rank-3, or rank-4 `[1,1,A,B]`) relu rides the LUT spell as `max(x, 0)`
 in one program (scalar-maximum constants: clamp low 0, high +inf,
 slopes 1). Relu at `(64,1,1)` and `(512,1,1)` keeps its native program.
-Every other relu rewrites to `maximum` against zero, then 64-lane splits.
+A relu whose element count is a whole multiple of an encoder surface
+runs as that many flat programs on its spell, each binding the next
+contiguous slice (`[1,256,1500,64]` is 16 x `{1,375,4096}`): relu is
+elementwise, so the logical shape does not reach the surface. Every
+other relu rewrites to `maximum` against zero, then 64-lane splits.
 Do not compile relu on the 375×375 score surface.
 
 Norm keys `(operation, input CHW, output CHW, axisMask, keepDims)`.
@@ -153,6 +157,9 @@ the constant section. Relu at `[1,1024,375]` and `[1,375,4096]` on that
 spell matches the split bit for bit on both M1 laptops: one program, 0.23 ms and 0.62 ms
 warm, against 212 ms and 769 ms for the 6000- and 24000-program split
 (`receipts/2026-12-02-h13-relu-encoder-surface`).
+Relu at `[1,256,1500,64]` as 16 flat programs is bit-identical to the
+384,000-program split on the 13-inch M1: 7.5 to 11.2 ms device time
+against 10,383 ms warm (`receipts/2026-12-02-h13-relu-rank4-tiles`).
 
 `supportsNormParity(LayerNorm, {1024,1,1}, 0x02)` is true.
 `supportsNormParity(LayerNorm, {1,375,1024}, 0x08)` is false.

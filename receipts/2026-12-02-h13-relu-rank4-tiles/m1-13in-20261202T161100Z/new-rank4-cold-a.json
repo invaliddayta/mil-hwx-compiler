@@ -1,0 +1,26 @@
+{
+  "plan": "out/tiles-rank4",
+  "mode": "cold",
+  "programs": 16,
+  "stride": 1536000,
+  "elements": 24576000,
+  "payloadSha256": "590687c2454ab00e10ba37aae477ad042c02a9b2c3f2e89cf2d821aa8f8cd6ff",
+  "seed": 20261202,
+  "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4",
+  "outputSha256": [
+    "f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"
+  ],
+  "exact": true,
+  "deviceSeconds": [
+    0.03650273500034018,
+    0.036335192000478855,
+    0.03432595899971602
+  ],
+  "wallSeconds": [
+    0.10167311400005019,
+    0.10158010700001796,
+    0.09955791499987754
+  ],
+  "medianDeviceSeconds": 0.036335192000478855,
+  "medianWallSeconds": 0.10158010700001796
+}

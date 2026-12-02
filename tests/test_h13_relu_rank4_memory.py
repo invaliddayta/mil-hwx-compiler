@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-# Compiles probes/relu_rank4.mil for H13 under a 4 GiB address-space cap.
+# Compiles probes/relu_rank4_untiled.mil for H13 under a 4 GiB address-space cap.
 #
-# The 24.5M-element relu splits into 384,000 64-lane programs. Before the
+# The 24.5M-element relu divides by neither encoder unary surface, so it
+# splits into 382,500 64-lane programs. (probes/relu_rank4.mil now tiles
+# onto the {1,375,4096} spell as 16 programs; tests/test_h13_silu_envelope_cli.py
+# covers it.) Before the
 # streaming writer the compiler retained one manifest record and one .hwx
 # payload per slice — about 63 GiB live for this probe (OOM under a 16 GiB
 # cap, SIGSEGV under 4 GiB). Records now stream to the manifest as JSON
@@ -18,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from timeouts import scaled_timeout
 
 compiler = str(Path(sys.argv[1] if len(sys.argv) > 1 else 'build/mil-hwxc').resolve())
-probe = Path(__file__).resolve().parents[1] / 'probes' / 'relu_rank4.mil'
+probe = Path(__file__).resolve().parents[1] / 'probes' / 'relu_rank4_untiled.mil'
 CAP = 4 << 30
 
 
@@ -37,12 +40,12 @@ with tempfile.TemporaryDirectory() as work:
 
     manifest = json.loads((out / 'manifest.json').read_text())
     programs = manifest['programs']
-    assert len(programs) == 384000, len(programs)
+    assert len(programs) == 382500, len(programs)
     assert manifest['dispatchPlan'] == list(range(len(programs)))
     # Every slice of the split emits the same encoded program; the slice
     # offsets live only in the manifest records.
     first = (out / programs[0]['file']).read_bytes()
     assert (out / programs[-1]['file']).read_bytes() == first
-    assert programs[-1]['inputs'][0]['slice']['elementOffset'] == 383999 * 64
+    assert programs[-1]['inputs'][0]['slice']['elementOffset'] == 382499 * 64
 
 print('H13 relu_rank4 split under 4 GiB: PASS')

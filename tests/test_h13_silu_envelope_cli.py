@@ -77,6 +77,34 @@ with tempfile.TemporaryDirectory(prefix="mil-hwx-h13-silu-envelope-") as directo
         expected[37] = expected[39] = 0x3C00
         expected[41], expected[42] = 0x0040, 0x0001
         assert list(halves) == expected, [hex(value) for value in halves]
+    # Tiled relu: a relu over a whole multiple of an encoder surface runs as
+    # that many flat programs on the surface's spell (the larger surface
+    # wins). Each tile binds the next contiguous slice; payloads are
+    # identical because the offsets live only in the manifest.
+    for shape, tiles, surface in (("[1, 256, 1500, 64]", 16, 375 * 4096),
+                                  ("[1, 375, 1024]", 1, 1024 * 375),
+                                  ("[1, 8, 375, 4096]", 8, 375 * 4096),
+                                  ("[1, 1, 1024, 375]", 1, 1024 * 375)):
+        name = f"relu-tiled-{shape}"
+        manifest = compile_source(root, name, source("relu", shape))
+        programs = manifest["programs"]
+        assert len(programs) == tiles, len(programs)
+        payloads = {(root / name / program["file"]).read_bytes() for program in programs}
+        assert len(payloads) == 1, len(payloads)
+        for index, program in enumerate(programs):
+            assert program["operation"] == "relu"
+            assert program["encoder"] == "h13-oracle-parity"
+            for binding in program["inputs"] + program["outputs"]:
+                window = binding.get("slice", {"elementOffset": 0,
+                                               "elementCount": surface,
+                                               "physicalElements": surface})
+                assert window["elementOffset"] == index * surface, window
+                assert window["elementCount"] == surface, window
+                assert window["physicalElements"] == surface, window
+    # Not a whole multiple of either surface: the 64-lane maximum split stays.
+    manifest = compile_source(root, "relu-split", source("relu", "[1, 1, 375, 375]"))
+    assert len(manifest["programs"]) == (375 * 375 + 63) // 64
+    assert manifest["programs"][0]["operation"] == "maximum"
     compile_source(root, "silu-128", source("silu", "[1, 128, 1, 1]"),
                    expected_code="h13.unary-outside-envelope")
     compile_source(root, "gelu-128", source("gelu", "[1, 128, 1, 1]"),

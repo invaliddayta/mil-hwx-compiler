@@ -1261,7 +1261,33 @@ struct H13ParityPlan {
     ane::h13::ElementwiseShape shape;
     NSUInteger elements;
     NSUInteger inputCount;
+    NSUInteger tiles;
 };
+
+/// Relu over a whole multiple of an encoder unary surface runs as that many
+/// flat programs on the surface's spell: max(x, 0) is elementwise, so a
+/// contiguous slice packed row by row is a valid surface whatever the
+/// logical shape. The larger surface wins.
+// shortcut: relu only; the LUT unaries share the spell but stay untiled per THEORY.MD until measured.
+static BOOL encoderTilePlan(ANEGraphValue *value, ane::h13::UnaryOperation operation,
+                            ane::h13::ElementwiseShape *shape, NSUInteger *tiles) {
+    NSUInteger elements = 0;
+    if (operation != ane::h13::UnaryOperation::Relu ||
+        value.type.kind != ANEValueTypeKindTensor ||
+        value.type.elementType != ANEElementTypeFP16 ||
+        !tensorElementCount(value, &elements)) return NO;
+    const ane::h13::ElementwiseShape surfaces[] = {{1, 375, 4096}, {1, 1024, 375}};
+    for (const auto &surface : surfaces) {
+        const NSUInteger surfaceElements =
+            (NSUInteger)surface.channels * surface.height * surface.width;
+        if (elements % surfaceElements ||
+            !ane::h13::supportsElementwise(operation, surface)) continue;
+        *shape = surface;
+        *tiles = elements / surfaceElements;
+        return YES;
+    }
+    return NO;
+}
 
 /// The decoded shapes a tensor may lower through: its literal NCHW geometry
 /// when spatial, and its channel-flattened form, which shares the physical
@@ -1345,10 +1371,19 @@ static BOOL parityPlan(ANEGraphOperation *operation,
                 shapes[index].height * shapes[index].width;
             candidate.unary = YES;
             candidate.inputCount = 1;
+            candidate.tiles = 1;
             *plan = candidate;
             return YES;
         }
-        return NO;
+        if (!encoderTilePlan(operation.results[0], candidate.unaryOperation,
+                             &candidate.shape, &candidate.tiles))
+            return NO;
+        candidate.elements = (NSUInteger)candidate.shape.channels *
+            candidate.shape.height * candidate.shape.width;
+        candidate.unary = YES;
+        candidate.inputCount = 1;
+        *plan = candidate;
+        return YES;
     }
     if (!binaryEncoding(name, &candidate.binaryOperation) ||
         operation.arguments.count != 2 || !y) return NO;
@@ -1380,6 +1415,7 @@ static BOOL parityPlan(ANEGraphOperation *operation,
             shapes[index].height * shapes[index].width;
         candidate.scalarConstant = !runtime && !candidate.constantBlob;
         candidate.inputCount = runtime ? 2 : 1;
+        candidate.tiles = 1;
         *plan = candidate;
         return YES;
     }
@@ -3582,7 +3618,10 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     candidate);
             ane::h13::ElementwiseShape shapes[2];
             NSUInteger shapeCount = parityShapes(result, shapes);
-            BOOL nativeRelu = NO;
+            ane::h13::ElementwiseShape tileShape{};
+            NSUInteger tileCount = 0;
+            BOOL nativeRelu = encoderTilePlan(result, ane::h13::UnaryOperation::Relu,
+                                              &tileShape, &tileCount);
             for (NSUInteger index = 0; index < shapeCount; ++index)
                 nativeRelu = nativeRelu ||
                     ane::h13::supportsElementwise(ane::h13::UnaryOperation::Relu,
@@ -4229,6 +4268,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 inputSliceElements = outputSliceElements =
                     inputPhysicalElements = outputPhysicalElements =
                         operationPlan.elements;
+                sliceCount = operationPlan.tiles;
             } else if (broadcast) {
                 // Each operand covers its own whole tensor: a broadcast reads
                 // fewer elements from y than it writes to the result.
@@ -4354,7 +4394,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                 } else if (batched) {
                     inputOffset = outputOffset = 0;
                 } else if (parity || broadcast || normalization || convolution) {
-                    outputOffset =
+                    // A tiled parity plan walks contiguous surface-sized slices.
+                    inputOffset = parity ? sliceIndex * operationPlan.elements : 0;
+                    outputOffset = inputOffset +
                         [[outputBaseOffsets objectForKey:operation] unsignedIntegerValue];
                 } else if (!tiled && !booleanLowered && !linearParity &&
                        !ffnChain && !transposeParity && !sliceParity) {

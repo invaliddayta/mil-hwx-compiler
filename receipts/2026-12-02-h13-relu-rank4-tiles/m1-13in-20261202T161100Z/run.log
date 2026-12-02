@@ -1,0 +1,18 @@
+host 13-inch-M1 boot 74428319-21f4-4797-9f99-2dbe0f561fd7 kernel 7.3.0-lab-nightly
+b983c6e81cd219b30830dd9a58374755792f8f5a141f121abecc9643053be8c8  relu_tiles_ab.py
+f87f05396775b17964be552d54bbe93de92b80853e1b1be0b4f78d5fa813dc46  tools/h13_reference.py
+835bc526b61ba620289faf8be915f09cebe0da4db900a0152664181410b26b3e  tools/h13_run_linux.py
+789f5df961cd62d19199539718cbf7b4c4ff6fed93b761358eb4d050f320fb11  research/h13_td.py
+f62235fe8f802040d33e958ac02190fad756b6d211da853e171d796db3f647a2  research/inspect_anec.py
+26e6522f0557804f29aa3e805e5ff6c0bbb74cfa969d36d55c1b9af7a5f3958e  plans/base-rank4/plan.json
+2f7e9b29fc72d2971011e65b172df3cf3f478e98de563c9f644ed4cc1641c489  plans/new-rank4/plan.json
+3d73787c1fc04842da72bb6e1a1930ffa1d3c7b7280ab7d838add2da2edfba22  plans/base-rank4/program.anec
+590687c2454ab00e10ba37aae477ad042c02a9b2c3f2e89cf2d821aa8f8cd6ff  plans/new-rank4/program.anec
+faults-before 0
+{"plan": "out/tiles-rank4", "mode": "warm", "programs": 16, "stride": 1536000, "elements": 24576000, "payloadSha256": "590687c2454ab00e10ba37aae477ad042c02a9b2c3f2e89cf2d821aa8f8cd6ff", "seed": 20261202, "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4", "outputSha256": ["f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"], "exact": true, "medianDeviceSeconds": 0.007504893999794149, "medianWallSeconds": 0.06258578300003137}
+{"plan": "out/base-rank4", "mode": "warm", "programs": 384000, "stride": 64, "elements": 24576000, "payloadSha256": "3d73787c1fc04842da72bb6e1a1930ffa1d3c7b7280ab7d838add2da2edfba22", "seed": 20261202, "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4", "outputSha256": ["f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"], "exact": true, "medianDeviceSeconds": 10.382730166070132, "medianWallSeconds": 11.022466415000054}
+{"plan": "out/tiles-rank4", "mode": "warm", "programs": 16, "stride": 1536000, "elements": 24576000, "payloadSha256": "590687c2454ab00e10ba37aae477ad042c02a9b2c3f2e89cf2d821aa8f8cd6ff", "seed": 20261202, "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4", "outputSha256": ["f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"], "exact": true, "medianDeviceSeconds": 0.011249348000546888, "medianWallSeconds": 0.07597360099998696}
+{"plan": "out/tiles-rank4", "mode": "cold", "programs": 16, "stride": 1536000, "elements": 24576000, "payloadSha256": "590687c2454ab00e10ba37aae477ad042c02a9b2c3f2e89cf2d821aa8f8cd6ff", "seed": 20261202, "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4", "outputSha256": ["f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"], "exact": true, "medianDeviceSeconds": 0.036335192000478855, "medianWallSeconds": 0.10158010700001796}
+{"plan": "out/base-rank4", "mode": "cold", "programs": 384000, "stride": 64, "elements": 24576000, "payloadSha256": "3d73787c1fc04842da72bb6e1a1930ffa1d3c7b7280ab7d838add2da2edfba22", "seed": 20261202, "inputSha256": "ab902e3b7554d5e83c22b3e972f19b62911e254352c4f786aa1c1bb12145fdf4", "outputSha256": ["f628300f23c2136da606867e3572f00cee07667198a6050562f477a541a35518"], "exact": true, "medianDeviceSeconds": 60.908694195974704, "medianWallSeconds": 61.943317084}
+faults-after 0
+DONE results-20261202T161100Z
