@@ -124,5 +124,23 @@ cp "$0" "$R/scripts/privacy_check-tests.sh"
 git -C "$R" add .; git -C "$R" commit -qm guard
 g vbase..main >/dev/null 2>&1; rc=$?; [ $rc -eq 0 ] || { echo "FAIL16 self-trigger rc=$rc"; FAILS=$((FAILS+1)); }
 
+# 17 REAL HOOK new-branch: skips already-pushed destination history, still blocks new offenders
+BR3="$T/remote3.git"; mkdir -p "$BR3"; git init -q --bare "$BR3"
+C3="$T/clone3"; git clone -q "$BR3" "$C3" 2>/dev/null; git -C "$C3" checkout -q -b main
+mkdir -p "$C3/hooks"; cp "$CHECKER" "$C3/hooks/privacy_check.py"; cp "$HOOK" "$C3/hooks/pre-push"
+chmod +x "$C3/hooks/pre-push" "$C3/hooks/privacy_check.py"
+git -C "$C3" config user.email "$ID"; git -C "$C3" config user.name "t"; git -C "$C3" config core.hooksPath hooks
+printf '%s|%s|%s\n' "$H1" "$SEC" "$UPATH" > "$C3/.private-patterns"
+printf 'token=%s\n' "$SEC" > "$C3/leaked-old.txt"
+git -C "$C3" add .; git -C "$C3" commit -qm old-leak
+# seed the destination with the offender (bypassing the hook for seeding only)
+git -C "$C3" push --no-verify origin HEAD:main >/dev/null 2>&1
+git -C "$C3" checkout -qb cleanfeat
+echo ok > "$C3/ok.txt"; git -C "$C3" add .; git -C "$C3" commit -qm ok
+git -C "$C3" push origin HEAD:cleanfeat >/dev/null 2>&1; rc=$?; [ $rc -eq 0 ] || { echo "FAIL17 clean-new-branch rc=$rc"; FAILS=$((FAILS+1)); }
+git -C "$C3" checkout -qb badfeat
+printf 'token=%s\n' "$SEC" > "$C3/leak-new.txt"; git -C "$C3" add .; git -C "$C3" commit -qm new-leak
+git -C "$C3" push origin HEAD:badfeat >/dev/null 2>&1; rc=$?; [ $rc -eq 1 ] || { echo "FAIL17 new-offender rc=$rc"; FAILS=$((FAILS+1)); }
+
 rm -rf "$T" "$SITE"
 if [ $FAILS -eq 0 ]; then echo ALL_GUARD_V5_TESTS_PASS; else echo "FAILURES=$FAILS"; exit 1; fi

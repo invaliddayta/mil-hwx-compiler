@@ -111,6 +111,13 @@ def main():
         sys.exit(0)
 
     if args[0] == "--hook":
+        # optional --remote <name>: the destination remote git passed as $1
+        dest = None
+        if "--remote" in args:
+            i = args.index("--remote")
+            if i + 1 >= len(args):
+                die("--remote requires the remote name")
+            dest = args[i + 1] or None
         stdin = sys.stdin.buffer.read().decode("utf-8", "replace")
         toplevel = run(["git", "rev-parse", "--show-toplevel"],
                        b"").decode().strip()
@@ -123,13 +130,33 @@ def main():
             local_ref, local_sha, remote_ref, remote_sha = parts
             if local_sha == ZERO:
                 continue  # deletion
+            # exclusions: only the DESTINATION remote's already-pushed
+            # history (its refs were scanned when they landed there);
+            # rescanning pre-existing remote history made every new-branch
+            # push fail on old offenders outside this push. Without a known
+            # remote name fall back to the conservative full-history scan.
             if remote_sha == ZERO:
-                ranges = [local_sha]  # new ref: full history, conservative
+                known = subprocess.run(["git", "-C", toplevel, "remote",
+                                        "get-url", dest] if dest else ["false"],
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+                excl = []
+                if dest and known.returncode == 0:
+                    # a fetch hiccup (offline) must not hard-block: fall back
+                    # to the conservative full-history scan
+                    fetch = subprocess.run(["git", "-C", toplevel, "fetch",
+                                            "--quiet", dest],
+                                           stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+                    if fetch.returncode == 0:
+                        excl = ["--remotes=" + dest]
+                ranges = [local_sha]
             else:
+                excl = []
                 ranges = ["%s..%s" % (remote_sha, local_sha)]
             for rng in ranges:
                 p = subprocess.run([sys.executable, os.path.abspath(__file__),
-                                    rng],
+                                    rng, "--not"] + excl,
                                    env={**os.environ,
                                         "PRIVACY_REPO": toplevel},
                                    stdout=subprocess.DEVNULL)
@@ -143,6 +170,7 @@ def main():
     if not os.path.isdir(repo):
         die("PRIVACY_REPO '%s' is not a directory" % repo)
     rng = args[0]
+    nots = [a for a in args[1:] if a != "--not"]  # rev-list exclusions
     base_part, sep, head_part = rng.partition("..")
     if sep:
         if not base_part or not head_part:
@@ -163,7 +191,7 @@ def main():
         sys.stderr.write("privacy-check DEBUG: repo=%s range=%s patterns=%d site=%s\n" % (
             repo, rng, len(regexes),
             os.path.isfile(os.path.join(repo, os.environ.get("PRIVACY_PATTERNS_NAME", ".private-patterns")))))
-    commits = run(["git", "-C", repo, "rev-list", rng]).decode().split()
+    commits = run(["git", "-C", repo, "rev-list", rng, "--not"] + nots).decode().split()
     hits = []
     for c in commits:
         msg = run(["git", "-C", repo, "log", "-1", "--format=%B", c])

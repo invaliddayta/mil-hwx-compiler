@@ -86,6 +86,20 @@ static NSData *loadBlob(ANEGraphArgument *blob, NSUInteger expectedBytes,
                   blob.range);
         return nil;
     }
+    // payloadOffset is absolute. Legacy packagers wrote it header-relative
+    // (e.g. 24 = right after the subheader); an absolute read of such a value
+    // silently returns a window shifted by the whole chunk header. Reject it
+    // loudly instead of miscompiling the constant.
+    if (payloadOffset < chunkOffset + 24) {
+        emitError(diagnostics, @"ane.model.legacy-relative-blob-offset",
+                  [NSString stringWithFormat:
+                  @"BLOBFILE payload offset %llu lies inside the chunk header at "
+                  "offset %llu; legacy header-relative offsets are unsupported - "
+                  "rewrite the packager to store the absolute payload offset",
+                  (unsigned long long)payloadOffset, (unsigned long long)chunkOffset],
+                  blob.range);
+        return nil;
+    }
     return [file subdataWithRange:NSMakeRange((NSUInteger)payloadOffset,
                                                expectedBytes)];
 }

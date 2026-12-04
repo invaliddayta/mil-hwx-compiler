@@ -1,8 +1,10 @@
 #!/bin/sh
 # pre-push hook: thin wrapper; resolves sibling privacy_check.py.
+# git passes the destination remote name as $1 - forward it so the
+# new-branch scan excludes only that remote's already-pushed history.
 zero=0000000000000000000000000000000000000000
 HERE=$(cd "$(dirname "$0")" && pwd)
 CHECK="$HERE/privacy_check.py"
 [ -f "$CHECK" ] || CHECK="$HERE/../privacy_check.py"
 [ -f "$CHECK" ] || { echo "privacy-check: privacy_check.py missing" >&2; exit 1; }
-exec python3 "$CHECK" --hook
+exec python3 "$CHECK" --hook --remote "${1:-}"
