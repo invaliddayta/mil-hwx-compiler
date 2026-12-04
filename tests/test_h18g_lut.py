@@ -89,7 +89,7 @@ def main():
         assert program["elements"] == 256
         assert program["bytes"] == LUT_PACK_BYTES
         rp = program["runProg"]
-        assert rp["text"] == 0x30010000 and rp["kern"] == 0x30018000
+        assert rp["text"] == 0x30080000 and rp["kern"] == 0x30088000
 
         pack = (root / "out" / program["file"]).read_bytes()
         assert pack[:4] == b"ANEP"

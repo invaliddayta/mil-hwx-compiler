@@ -51,7 +51,7 @@ def main():
         assert manifest["target"] == "H18G" and manifest["soc"] == "T8152"
         assert manifest["runProg"] == {
             "bufs": 0x30000000, "text": 0x30008000, "text_const": 0x280,
-            "kern": 0x30010000, "kern_slot": 1,
+            "kern": 0x30060000, "kern_slot": 1,
         }
         (root / "model.mil").write_text(MIL.replace("transpose_x = f", "transpose_x = true"))
         result = subprocess.run(args, capture_output=True, text=True, check=False)
