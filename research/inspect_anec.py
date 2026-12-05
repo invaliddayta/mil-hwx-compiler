@@ -725,20 +725,49 @@ def find_bindings(manifest, name, direction, constants=False):
     return matches
 
 
+def column_block_order(binding):
+    """Returns the physical column table for a block-permuted surface, or
+    None for a row-major one. A binding's `columnBlockOrder` records, per
+    physical 16-column block slot o, the logical block index the program
+    stored there -- the m>512 envelope matmuls write this order while
+    their descriptors still declare contiguous strides. The returned
+    table maps each logical column to its physical column slot.
+    """
+    order = binding.get('columnBlockOrder')
+    if order is None:
+        return None
+    nchw = binding.get('nchw')
+    width = nchw[3] if nchw else 0
+    require(width % 16 == 0 and len(order) == width // 16 and
+            all(type(block) is int for block in order) and
+            sorted(order) == list(range(width // 16)),
+            'columnBlockOrder must permute the surface column blocks')
+    columns = [0] * width
+    for o, block in enumerate(order):
+        for i in range(16):
+            columns[block * 16 + i] = o * 16 + i
+    return columns
+
+
 def convert_tensor(binding, data, pack):
     """Packs dense fp16 into, or reads it back from, the physical surface.
 
     The elementwise surface holds one element per 64-byte lane; the parity
     matvec surface holds dense rows, so the row stride comes from the binding.
+    A `columnBlockOrder` binding permutes each row's 16-column blocks.
     """
     logical, physical = binding['logicalBytes'], binding['allocationBytes']
     require(len(data) == (logical if pack else physical), 'incorrect tensor byte count')
     nchw = binding.get('nchw')
     width, row = (nchw[3], nchw[5]) if nchw else (1, 64)
+    columns = column_block_order(binding)
     result = bytearray(physical if pack else logical)
     for element in range(logical // 2):
         dense = element * 2
-        offset = (element // width) * row + (element % width) * 2
+        column = element % width
+        if columns is not None:
+            column = columns[column]
+        offset = (element // width) * row + column * 2
         if pack:
             result[offset:offset + 2] = data[dense:dense + 2]
         else:

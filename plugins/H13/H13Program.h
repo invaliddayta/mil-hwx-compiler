@@ -121,6 +121,12 @@ struct TensorLayout {
     /// used before the boolean ops, 1 for the bool compare/cond surfaces
     /// the boolean captures bind. Defaults keep old initializers valid.
     std::uint32_t elementSize = 2;
+    /// Physical order of the result surface's 16-column blocks, or empty
+    /// when the surface is row-major. The m>512 envelope matmuls write
+    /// 16-column blocks in a task-geometry order while the descriptor
+    /// still declares contiguous row strides; entry o is the logical
+    /// block index physically stored at block slot o.
+    std::vector<std::uint32_t> columnBlockOrder = {};
 };
 
 struct Program {

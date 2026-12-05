@@ -1142,11 +1142,19 @@ static NSDictionary *binding(ANEGraphValue *value,
     for (NSNumber *dimension in logicalShape)
         elements *= dimension.unsignedIntegerValue;
     const NSUInteger elementSize = layout.elementSize == 1 ? 1 : 2;
-    return @{@"name": value.name,
+    NSMutableDictionary *binding = [@{@"name": value.name,
         @"dtype": elementSize == 1 ? @"bool" : @"float16",
         @"shape": logicalShape, @"logicalBytes": @(elements * elementSize),
         @"index": @(layout.index), @"nchw": physical,
-        @"allocationBytes": @(layout.allocationBytes)};
+        @"allocationBytes": @(layout.allocationBytes)} mutableCopy];
+    if (!layout.columnBlockOrder.empty()) {
+        NSMutableArray *order = [NSMutableArray
+            arrayWithCapacity:layout.columnBlockOrder.size()];
+        for (std::uint32_t block : layout.columnBlockOrder)
+            [order addObject:@(block)];
+        binding[@"columnBlockOrder"] = order;
+    }
+    return binding;
 }
 
 static HWXObjectBinding *objectBinding(const ane::h13::TensorLayout &layout,

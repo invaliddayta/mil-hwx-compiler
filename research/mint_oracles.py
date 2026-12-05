@@ -649,6 +649,14 @@ def envelope_campaign() -> list[dict[str, Any]]:
     cases.append(env_matmul(128, 2048, 2048, w_storage="runtime", transpose_x=True))
     cases.append(env_matmul(128, 2048, 2048, w_storage="runtime", transpose_x=True,
                             transpose_y=False))
+    # Boundary probes above the captured m<=512 envelope grid: does
+    # Apple keep a single-program form at m in (640, 768, 1024) or does
+    # it split into m<=512 blocks itself? 2048x1024 and 512x2048 are
+    # the qwen4 guN/downK block geometries; 2048x2048 is the control.
+    for rows in (640, 768, 1024):
+        for reduction, columns in ((2048, 1024), (512, 2048),
+                                   (2048, 2048)):
+            cases.append(env_matmul(rows, reduction, columns))
     for sequence in (64, 128, 256, 512):
         for depth in (64, 128):
             cases.append(env_matmul(sequence, depth, sequence, batch=1,

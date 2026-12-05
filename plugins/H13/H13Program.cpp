@@ -763,6 +763,45 @@ TensorLayout matvecTensor(std::uint32_t index, std::uint32_t rows,
     return {index, {1, 1, rows, width, plane, row}, alignTile(plane)};
 }
 
+/// The physical order of an m>512 envelope matmul result's 16-column
+/// blocks, measured on m1max-host for every minted m{640,768,1024} row
+/// (research/h13-td-fields.md "Output surface layout at M > 512"): the
+/// permutation is identical across m for a given (reduction, columns)
+/// and tracks the task column tiling. Entry o is the logical block
+/// index stored at physical block slot o. Empty for every other shape,
+/// whose result surface is row-major.
+std::vector<std::uint32_t> matvecColumnBlockOrder(
+    MatmulShape shape, const OracleMatmulTemplate *envelope) {
+    std::vector<std::uint32_t> order;
+    if (shape.rows <= 512 || shape.columns % 16)
+        return order;
+    if (!envelope)
+        // A subset or legacy task geometry above 512 rows has no
+        // measured result order; refuse rather than declare a layout
+        // the device may not write.
+        throw std::invalid_argument(
+            "H13 m>512 matmul result order is unmeasured without a "
+            "minted envelope row");
+    const std::uint32_t blocks = shape.columns / 16;
+    order.resize(blocks);
+    if (shape.reduction == 512 && shape.columns == 2048) {
+        static const std::uint32_t table[16] = {
+            0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15};
+        for (std::uint32_t o = 0; o != blocks; ++o)
+            order[o] = 64 * (o & 1) + ((o >> 1) & 3) + 4 * table[o >> 3];
+    } else if (shape.reduction == 2048 &&
+               (shape.columns == 1024 || shape.columns == 2048)) {
+        const std::uint32_t lanes = shape.columns / 256;
+        for (std::uint32_t o = 0; o != blocks; ++o)
+            order[o] = (o % lanes) * 16 + o / lanes;
+    } else {
+        throw std::invalid_argument(
+            "H13 m>512 matmul result order is unmeasured at this "
+            "(reduction, columns)");
+    }
+    return order;
+}
+
 /// Writes a decoded LUT block, little-endian, at a byte offset in a section.
 template <std::size_t N>
 void putWords(std::vector<std::uint8_t> &bytes, std::size_t offset,
@@ -1317,6 +1356,8 @@ Program encodeMatmulParity(MatmulShape shape, const std::uint8_t *weights,
                              : matvecTensor(5, shape.rows, shape.reduction)};
     }
     program.output = matvecTensor(4, shape.rows, shape.columns);
+    program.output.columnBlockOrder =
+        matvecColumnBlockOrder(shape, envelope);
     if (legacy) {
         program.task = taskBytesFor(legacy->words, legacy->wordCount);
         program.firstTaskBytes = legacy->firstTaskBytes;

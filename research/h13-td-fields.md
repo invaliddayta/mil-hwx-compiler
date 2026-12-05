@@ -416,6 +416,29 @@ Rank does not change the stream. `rrmm_r2rr_m64_k64_n64_tx0_ty0` and
 `rrmm_r3rr_m64_k64_n64_tx0_ty0_b1` decode to identical words, descriptors, and
 section hashes, which is why the encoder normalizes rank before lookup.
 
+## Output surface layout at M > 512
+
+At M <= 512 the result surface is plain row-major `[M, N]` fp16. At
+M in {640, 768, 1024} the surface holds 16-column blocks in a
+task-geometry-dependent order even though the tensor descriptor still
+declares contiguous row strides; a consumer must de-interleave. The
+input surface stays row-major in every case. Measured flat-to-logical
+block maps (permutation is the same for every M in {640, 768, 1024}):
+
+- `K = 2048, N = 2048` (9 tasks): flat block `o` holds column block
+  `j = (o mod 8) * 16 + o div 8`.
+- `K = 2048, N = 1024` (5 tasks): `j = (o mod 4) * 16 + o div 4` over
+  64 blocks per row.
+- `K = 512, N = 2048` (3 tasks): `j = 64 * (o mod 2) + J(o div 2)`
+  with `J(t) = (t mod 4) + 4 * T(t div 4)` and
+  `T = {0,1,4,5,8,9,12,13,2,3,6,7,10,11,14,15}`.
+
+Evidence: device readback of all nine `env_mm_r2rb_m{640,768,1024}`
+programs on m1max-host, de-interleaved output matches an fp16
+reference to maxdiff <= 0.0013. No closed form for the permutation is
+claimed; it tracks the task column tiling, which the M <= 512 sweep
+already showed is not monotonic in the geometry.
+
 ## Constant sections
 
 - A runtime second operand leaves the section 16 KiB of zeros: nothing is

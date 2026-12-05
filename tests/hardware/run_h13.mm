@@ -54,17 +54,42 @@ static ANEHWXBinding *runtimeBinding(NSDictionary *binding, ANESurfaceRole role)
         planeStrideBytes:plane batchStrideBytes:batch];
 }
 
+/// Maps each logical column of a permuted-block surface to its physical
+/// column slot, or returns nil for a row-major surface. A binding's
+/// `columnBlockOrder` records, per physical 16-column block slot o, the
+/// logical block index the program stored there -- the m>512 envelope
+/// matmuls write this order while their descriptors still declare
+/// contiguous strides.
+static NSArray<NSNumber *> *physicalColumns(NSDictionary *binding) {
+    NSArray *order = binding[@"columnBlockOrder"];
+    if (!order) return nil;
+    NSUInteger width = [binding[@"nchw"][3] unsignedIntegerValue];
+    if (order.count * 16 != width) return nil;
+    NSMutableArray *columns = [NSMutableArray arrayWithCapacity:width];
+    for (NSUInteger c = 0; c < width; ++c) [columns addObject:@(0)];
+    for (NSUInteger o = 0; o < order.count; ++o)
+        for (NSUInteger i = 0; i < 16; ++i)
+            columns[[order[o] unsignedIntegerValue] * 16 + i] =
+                @(o * 16 + i);
+    return columns;
+}
+
 /// The physical byte offset of one logical element on this surface: the
 /// elementwise surface uses one 64-byte lane per element, the padded spatial
 /// surface a `max(64, W * 2)` row, and the parity matmul surface dense rows,
 /// so all three come from the binding's layout. A batched surface's IOSurface
 /// is sized from `allocationBytes`, never from the tensor descriptor's own
-/// size, which covers one batch element.
-static NSUInteger physicalOffset(NSDictionary *binding, NSUInteger element) {
+/// size, which covers one batch element. `columns` is nil unless the binding
+/// declares a `columnBlockOrder` block permutation.
+static NSUInteger physicalOffset(NSDictionary *binding,
+                                 NSArray<NSNumber *> *columns,
+                                 NSUInteger element) {
     NSArray *nchw = binding[@"nchw"];
     NSUInteger width = [nchw[3] unsignedIntegerValue];
     NSUInteger row = [nchw[5] unsignedIntegerValue];
-    return (element / width) * row + (element % width) * 2;
+    NSUInteger column = element % width;
+    if (columns) column = [columns[column] unsignedIntegerValue];
+    return (element / width) * row + column * 2;
 }
 
 static BOOL writePhysical(ANEIOSurfaceBuffer *buffer, NSData *dense,
@@ -82,8 +107,9 @@ static BOOL writePhysical(ANEIOSurfaceBuffer *buffer, NSData *dense,
     uint8_t *destination = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(buffer.ioSurface));
     memset(destination, 0, buffer.allocationByteLength);
     const uint8_t *source = static_cast<const uint8_t *>(dense.bytes) + offset * 2;
+    NSArray<NSNumber *> *columns = physicalColumns(binding);
     for (NSUInteger element = 0; element < count; ++element)
-        memcpy(destination + physicalOffset(binding, element),
+        memcpy(destination + physicalOffset(binding, columns, element),
                source + element * 2, 2);
     IOSurfaceUnlock(buffer.ioSurface, 0, nullptr);
     return YES;
@@ -100,9 +126,10 @@ static BOOL readPhysical(ANEIOSurfaceBuffer *buffer, NSMutableData *dense,
     const uint8_t *source = static_cast<const uint8_t *>(
         IOSurfaceGetBaseAddress(buffer.ioSurface));
     uint8_t *destination = static_cast<uint8_t *>(dense.mutableBytes) + offset * 2;
+    NSArray<NSNumber *> *columns = physicalColumns(binding);
     for (NSUInteger element = 0; element < count; ++element)
         memcpy(destination + element * 2,
-               source + physicalOffset(binding, element), 2);
+               source + physicalOffset(binding, columns, element), 2);
     IOSurfaceUnlock(buffer.ioSurface, kIOSurfaceLockReadOnly, nullptr);
     return YES;
 }
