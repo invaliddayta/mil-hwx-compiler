@@ -392,7 +392,7 @@ def main():
     # 5 rrmm_matvec) that commit 4849a0e moved to native encoders.
     expected = {"binary_runtime": 46, "binary_constant": 11, "unary": 28,
                 "matmul": 27, "normalization": 108, "reduction": 114,
-                "env_broadcast": 68, "env_matmul": 99, "env_conv": 15,
+                "env_broadcast": 68, "env_matmul": 102, "env_conv": 15,
                 "encoder_linear": 11, "encoder_bmm": 1, "chain": 1,
                 "encoder_structure": 5}
     for family in ("rrmm_broadcast", "rrmm_matmul", "rrmm_matvec",

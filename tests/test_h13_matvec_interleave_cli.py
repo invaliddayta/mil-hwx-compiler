@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="mil-hwx-h13-interleave-") as directory:
     root = Path(directory)
     cases = [(m, k, n)
              for k, n in ((2048, 2048), (2048, 1024), (512, 2048))
-             for m in (640, 768, 1024)] + [(512, 2048, 2048)]
+             for m in (640, 768, 1024, 2048)] + [(512, 2048, 2048)]
     for m, k, n in cases:
         mil = root / f'm{m}.mil'
         mil.write_text(matvec_mil(m, k, n))
