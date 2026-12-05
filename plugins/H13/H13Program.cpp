@@ -1106,20 +1106,35 @@ Program encodeMatvec(std::uint32_t reduction, const std::uint8_t *weights,
 /// every 256 output columns, a prologue first and a flagged tail last. A
 /// narrower column count is then the prologue plus the leading descriptors
 /// with the tail transplanted over the final slot; measured on-device at
-/// {256,2048,1024} and {512,2048,1024}.
+/// {256,2048,1024} and {512,2048,1024}. The same family carries the
+/// reduction in linear fields inside the prologue and every compute
+/// descriptor, so a smaller reduction keeps the whole stream and only
+/// rescales those words.
 const OracleMatmulTemplate *matmulSubsetTemplate(MatmulShape shape) {
-    if (shape.runtimeWeight || !shape.columns || shape.columns % 256)
+    // Whole tiles only: a kept descriptor addresses the full one-megabyte
+    // tile, so the reduction must divide the 16-slot layout (K*16*2 into
+    // 0x10000 per slot) and the column count must fill whole tiles.
+    if (shape.runtimeWeight || !shape.columns || !shape.reduction ||
+        shape.reduction % 256 || 2048 % shape.reduction ||
+        shape.columns % (0x100000 / (shape.reduction * 2)))
         return nullptr;
-    for (const auto &candidate : kMatmulEnvelopeTasks)
-        if (candidate.rows == shape.rows &&
-            candidate.reduction == shape.reduction &&
-            candidate.transposeX == shape.transposeX &&
-            candidate.transposeY == shape.transposeY &&
-            !candidate.runtimeWeight && candidate.taskCount > 1 &&
-            candidate.columns == 256 * (candidate.taskCount - 1) &&
-            shape.columns < candidate.columns)
-            return &candidate;
-    return nullptr;
+    const OracleMatmulTemplate *best = nullptr;
+    for (const auto &candidate : kMatmulEnvelopeTasks) {
+        if (candidate.rows != shape.rows ||
+            candidate.transposeX != shape.transposeX ||
+            candidate.transposeY != shape.transposeY ||
+            candidate.runtimeWeight || candidate.taskCount <= 1 ||
+            candidate.columns != 256 * (candidate.taskCount - 1) ||
+            shape.columns > candidate.columns ||
+            shape.reduction > candidate.reduction ||
+            (shape.columns == candidate.columns &&
+             shape.reduction == candidate.reduction))
+            continue;
+        if (!best || candidate.columns * candidate.reduction <
+                         best->columns * best->reduction)
+            best = &candidate;
+    }
+    return best;
 }
 
 bool supportsMatmulParity(MatmulShape shape) {
@@ -1141,12 +1156,28 @@ static std::vector<std::uint8_t> packMatvecInterleave(
     std::vector<std::uint8_t> packed(weightBytes);
     for (std::uint32_t column = 0; column != columns; ++column) {
         const std::uint32_t plane = column / group;
-        // Above 128 rows the multi-descriptor family keeps planes in source
-        // order (measured on-device, {256,2048,2048} and {512,2048,2048});
-        // below it the order reverses base-16 digits.
-        const std::uint32_t destinationPlane =
-            rows > 128 ? plane
-                       : (plane % 16) * (groups / 16) + plane / 16;
+        // Below 128 rows the order reverses base-16 digits. Above 128 rows
+        // each 1 MB task tile packs 16 slots of 64 KB, and every slot holds
+        // 0x10000/(reduction*group*2) consecutive sub-planes, so the plane
+        // order reverses inside each tile with that ratio (1 at
+        // reduction==2048, i.e. source order, matching the earlier
+        // on-device measurement of {256,2048,2048} / {512,2048,2048}; 4 at
+        // reduction==512, measured on {256,512,2048}).
+        std::uint32_t destinationPlane;
+        if (rows > 128) {
+            const std::uint32_t subPlanes =
+                group == 16 ? 0x10000 / (reduction * group * 2) : 1;
+            const std::uint32_t tilePlanes = 16 * subPlanes;
+            if (subPlanes > 1 && groups % tilePlanes == 0) {
+                const std::uint32_t local = plane % tilePlanes;
+                destinationPlane = (plane / tilePlanes) * tilePlanes +
+                                   (local % 16) * subPlanes + local / 16;
+            } else {
+                destinationPlane = plane;
+            }
+        } else {
+            destinationPlane = (plane % 16) * (groups / 16) + plane / 16;
+        }
         std::size_t destination =
             (static_cast<std::size_t>(destinationPlane) * reduction *
                  group + column % group) * 2;
@@ -1179,12 +1210,14 @@ std::vector<std::uint8_t> packMatvecWeights(MatmulShape shape,
                                 weights, weightBytes);
 }
 
-/// Trims a multi-descriptor template's task stream to `columns / 256`
-/// compute descriptors: leading descriptors verbatim, the tail's flags
-/// transplanted, and the per-descriptor output-width words rescaled.
+/// Reshapes a multi-descriptor template's task stream: `columns / 256`
+/// compute descriptors are kept (leading descriptors verbatim, the flagged
+/// tail transplanted into the final slot), the output-width words rescale
+/// to the new column count, and the reduction-encoded words rescale to
+/// `reduction` — an identity patch when the geometry already matches.
 static std::vector<std::uint8_t> matmulSubsetTask(
     const OracleMatmulTemplate &source, std::uint32_t columns,
-    std::uint32_t rows) {
+    std::uint32_t rows, std::uint32_t reduction) {
     std::vector<std::uint8_t> task =
         taskBytesFor(source.words, source.wordCount);
     std::vector<std::size_t> offsets;
@@ -1196,7 +1229,16 @@ static std::vector<std::uint8_t> matmulSubsetTask(
     }
     if (offsets.size() != source.taskCount)
         throw std::invalid_argument("H13 matmul subset: malformed task stream");
-    const std::uint32_t kept = columns / 256;
+    // Every compute descriptor consumes a one-megabyte constant tile and
+    // therefore covers 0x100000/(K*2) columns (256 at K=2048, 64 at
+    // K=8192); the synthesized stream keeps ceil(columns/colsPerTD) of
+    // them plus the flagged tail.
+    const std::uint32_t columnsPerTask = 0x100000 / (reduction * 2);
+    const std::uint32_t kept = (columns + columnsPerTask - 1) /
+                               columnsPerTask;
+    if (!kept || kept >= source.taskCount)
+        throw std::invalid_argument(
+            "H13 matmul subset: column count outside template span");
     const std::size_t tail = offsets.back();
     // A descriptor's size word describes the next descriptor in the chain;
     // the flagged tail's own word is a terminator, so its size is whatever
@@ -1205,21 +1247,44 @@ static std::vector<std::uint8_t> matmulSubsetTask(
     std::vector<std::uint8_t> out(task.begin(),
                                  task.begin() + offsets[kept]);
     out.insert(out.end(), task.begin() + tail, task.begin() + tail + tailSize);
+    const std::uint32_t inputBytes = rows * reduction * 2;
+    // The prologue carries the reduction as a lane offset and the input
+    // surface as total bytes; the compute descriptors carry it as element
+    // count, group stride and tile bytes.
+    storeLE32(out, offsets[0] + 43 * 4, 0x10000 + reduction);
+    storeLE32(out, offsets[0] + 48 * 4, 0x10000 + reduction);
+    storeLE32(out, offsets[0] + 63 * 4, inputBytes);
+    storeLE32(out, offsets[0] + 64 * 4, reduction * 2);
+    storeLE32(out, offsets[0] + 65 * 4, inputBytes);
+    storeLE32(out, offsets[0] + 66 * 4, inputBytes);
+    storeLE32(out, offsets[0] + 123 * 4, inputBytes);
+    storeLE32(out, offsets[0] + 124 * 4, inputBytes);
+    // Every compute descriptor's sixteen weight-plane addresses and its
+    // output column offset follow its position; the plane and
+    // descriptor strides scale with the reduction (K*32 and K*512 bytes)
+    // because the interleave packer emits K*16-element planes densely.
     for (std::uint32_t index = 1; index <= kept; ++index) {
         const std::size_t at = offsets[index];
+        storeLE32(out, at + 77 * 4, reduction);
+        storeLE32(out, at + 78 * 4, 0x80000 / reduction);
+        storeLE32(out, at + 96 * 4, inputBytes);
+        storeLE32(out, at + 97 * 4, inputBytes);
         // The output DMA span is columns*rows*2 bytes; w153 is the
         // column-pitch word and carries no row factor.
         storeLE32(out, at + 152 * 4, columns * rows * 2);
         storeLE32(out, at + 153 * 4, columns * 2);
         storeLE32(out, at + 154 * 4, columns * rows * 2);
         storeLE32(out, at + 155 * 4, columns * rows * 2);
+        // Plane addresses keep the template's 0x10000 slot stride inside
+        // each descriptor's one-megabyte constant tile; the output column
+        // offset follows the per-descriptor column span.
+        for (std::uint32_t plane = 0; plane != 16; ++plane)
+            storeLE32(out, at + (29 + plane) * 4,
+                      (index - 1) * 0x100000 + plane * 0x10000);
+        storeLE32(out, at + 151 * 4, (index - 1) * columnsPerTask * 2);
     }
     const std::size_t at = offsets[kept];
     storeLE32(out, at, (loadLE32(out, at) & 0xff000000u) | kept);
-    for (std::uint32_t plane = 0; plane != 16; ++plane)
-        storeLE32(out, at + (29 + plane) * 4,
-                  (kept - 1) * 0x100000 + plane * 0x10000);
-    storeLE32(out, at + 151 * 4, (kept - 1) * 0x200);
     return out;
 }
 
@@ -1262,10 +1327,16 @@ Program encodeMatmulParity(MatmulShape shape, const std::uint8_t *weights,
     }
     const auto *source = envelope ? envelope : subset;
     program.task =
-        subset ? matmulSubsetTask(*subset, shape.columns, shape.rows)
+        subset ? matmulSubsetTask(*subset, shape.columns, shape.rows,
+                                  shape.reduction)
                : taskBytesFor(source->words, source->wordCount);
     program.firstTaskBytes = source->firstTaskBytes;
-    program.taskCount = subset ? shape.columns / 256 + 1 : source->taskCount;
+    // The declared count is the emitted stream exactly: kept whole tiles
+    // plus the flagged tail (the subset gate already rejected partial
+    // tiles and reductions outside the 16-slot layout).
+    program.taskCount =
+        subset ? shape.columns / (0x100000 / (shape.reduction * 2)) + 1
+               : source->taskCount;
     program.constantOffsetBytes =
         subset ? (program.task.size() + 0x3f) & ~static_cast<std::size_t>(0x3f)
                : source->constantOffsetBytes;

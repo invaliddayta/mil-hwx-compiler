@@ -311,6 +311,41 @@ void checkMatvecInterleavePlaneOrder() {
         narrow, weights.data(), weights.size());
     assert(le16(narrowPacked, planeOffset(4, 0, 0)) == weight16(32, 0));
     assert(le16(narrowPacked, planeOffset(3, 3, 5)) == weight16(16 * 17 + 3, 5));
+
+    // At reduction==512 each 64 KB slot stacks 4 sub-planes, so the
+    // plane order reverses inside every 1 MB task tile with ratio 4:
+    // plane p (of 64 per tile) lands at (p % 16) * 4 + p / 16.
+    // Measured on-device against {256,512,2048} ramp probes.
+    constexpr std::uint32_t kColumns = 1024, kReduction = 512;
+    const auto weightK = [](std::uint32_t column, std::uint32_t index) {
+        return static_cast<std::uint16_t>((column * 512 + index) & 0xffff);
+    };
+    std::vector<std::uint8_t> weightsK(kColumns * kReduction * 2);
+    for (std::uint32_t column = 0; column != kColumns; ++column)
+        for (std::uint32_t index = 0; index != kReduction; ++index) {
+            const auto at = (column * kReduction + index) * 2;
+            const auto value = weightK(column, index);
+            weightsK[at] = static_cast<std::uint8_t>(value);
+            weightsK[at + 1] = static_cast<std::uint8_t>(value >> 8);
+        }
+    const auto planeOffsetK = [](std::uint32_t plane, std::uint32_t lane,
+                                 std::uint32_t index) {
+        return static_cast<std::size_t>(
+            (plane * kReduction * 16 + lane) * 2 + index * 16 * 2);
+    };
+    const ane::h13::MatmulShape deep{256, kReduction, kColumns,
+                                     false, true, false};
+    const auto deepPacked = ane::h13::packMatvecWeights(
+        deep, weightsK.data(), weightsK.size());
+    // Plane 1 lands in slot 1's stack position 0 (tile slot offset 4).
+    assert(le16(deepPacked, planeOffsetK(4, 0, 0)) == weightK(16, 0));
+    // Plane 16 wraps to slot 0's stack position 1 (offset 1).
+    assert(le16(deepPacked, planeOffsetK(1, 3, 5)) == weightK(16 * 16 + 3, 5));
+    // Plane 63 is the last slot's last sub-plane (offset 63).
+    assert(le16(deepPacked, planeOffsetK(63, 15, 15)) ==
+           weightK(16 * 63 + 15, 15));
+    // Plane 32 reverses to slot 0's stack position 2 (offset 2).
+    assert(le16(deepPacked, planeOffsetK(2, 7, 0)) == weightK(16 * 32 + 7, 0));
 }
 
 void checkMatmulSubsetEnvelope() {
@@ -352,6 +387,70 @@ void checkMatmulSubsetEnvelope() {
         assert(program.constants.size() == 1024 * 2048 * 2);
         assert(program.constantOffsetBytes >= program.task.size());
         assert(program.constantOffsetBytes % 64 == 0);
+    }
+
+    // {256,512,2048} keeps two full one-megabyte tiles (1024 columns
+    // each at K=512) — prologue + 2 compute descriptors + tail —
+    // verified PARITY-OK on-device at S=256/512.
+    {
+        std::vector<std::uint8_t> weights(2048 * 512 * 2);
+        const ane::h13::MatmulShape shape{256, 512, 2048, false, true,
+                                          false};
+        const auto program = ane::h13::encodeMatmulParity(
+            shape, weights.data(), weights.size());
+        assert(program.taskCount == 3);
+        std::vector<std::size_t> offsets;
+        for (std::size_t offset = 0;;) {
+            offsets.push_back(offset);
+            const auto next = le32(program.task, offset + 28);
+            if (!next) break;
+            offset = next;
+            assert(offsets.size() <= program.taskCount);
+        }
+        assert(offsets.size() == program.taskCount);
+        const std::size_t prologue = offsets[0];
+        assert(le32(program.task, prologue + 43 * 4) == 0x10000 + 512);
+        assert(le32(program.task, prologue + 63 * 4) == 256 * 512 * 2);
+        assert(le32(program.task, prologue + 64 * 4) == 512 * 2);
+        assert(le32(program.task, prologue + 123 * 4) == 256 * 512 * 2);
+        for (std::size_t index = 1; index != 3; ++index) {
+            const auto at = offsets[index];
+            assert(le32(program.task, at + 77 * 4) == 512);
+            assert(le32(program.task, at + 78 * 4) == 0x400);
+            assert(le32(program.task, at + 96 * 4) == 256 * 512 * 2);
+            assert(le32(program.task, at + 151 * 4) ==
+                   (index - 1) * 1024 * 2);
+            assert(le32(program.task, at + 152 * 4) == 2048 * 256 * 2);
+            assert(le32(program.task, at + 153 * 4) == 2048 * 2);
+            for (std::uint32_t plane = 0; plane != 16; ++plane)
+                assert(le32(program.task, at + (29 + plane) * 4) ==
+                       (index - 1) * 0x100000 + plane * 0x10000);
+        }
+        const std::size_t tail = offsets.back();
+        assert((le32(program.task, tail) & 0xff000000u) == 0x03000000u);
+        assert((le32(program.task, tail) & 0x00ffffffu) == 2);
+        assert(program.constants.size() == 2048 * 512 * 2);
+        assert(program.constantOffsetBytes >= program.task.size());
+        assert(program.constantOffsetBytes % 64 == 0);
+    }
+
+    // Partial tiles and reductions outside the 16-slot layout are
+    // rejected, not emitted: {256,512,256} would retain a 1024-column
+    // descriptor over 256 columns of constants, and {256,768,2048}
+    // cannot tile 48 KB sub-planes into 64 KB slots.
+    for (const ane::h13::MatmulShape bad :
+         {ane::h13::MatmulShape{256, 512, 256, false, true, false},
+          ane::h13::MatmulShape{256, 768, 2048, false, true, false},
+          ane::h13::MatmulShape{256, 1536, 1024, false, true, false}}) {
+        std::vector<std::uint8_t> weights(bad.columns * bad.reduction * 2);
+        bool threw = false;
+        try {
+            ane::h13::encodeMatmulParity(bad, weights.data(),
+                                         weights.size());
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        assert(threw);
     }
 }
 
