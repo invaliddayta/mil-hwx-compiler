@@ -269,6 +269,7 @@ test-h13: $(BUILD)/test_h13_encoding $(BUILD)/test_h13_anec $(BUILD)/mil-hwxc
 	python3 tests/test_h13_chain_envelope_cli.py $(BUILD)/mil-hwxc
 	python3 tests/test_h13_transpose_cli.py $(BUILD)/mil-hwxc
 	python3 tests/test_h13_slice_cli.py $(BUILD)/mil-hwxc
+	python3 tests/test_h13_ksplit_window_cli.py $(BUILD)/mil-hwxc
 	python3 research/mint_conv_probes.py --check
 .PHONY: test-h13-reference
 test-h13-reference: $(BUILD)/mil-hwxc

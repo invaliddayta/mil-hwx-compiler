@@ -2,6 +2,10 @@
 
 One entry per day the compiler changes. Newest first. Releases are tagged on GitHub.
 
+## 2026-12-05
+
+- Tests: `tests/test_h13_ksplit_window_cli.py` pins the H13 K-split input window end to end. A `[1,2048]` x `[512,2048]` transpose_y matmul emits four source-qualified matvec programs plus the partial-sum add tree; the test decodes every packed weight lane (16 blocks of 512 lanes, 32 fp16 each) and requires program `i`'s lane `j` to hold weight column `512*i + j`, with the manifest input slice reading `elementOffset` `512*i` over 512 elements. A 64-byte early read of the weight constant — the legacy header-relative BLOBFILE payload offset now refused as `ane.model.legacy-relative-blob-offset` — once rotated every lane by -32 columns: program `i` covered `[512*i-32, 512*i+480)`, the first 32 lanes of program 0 held header bytes, and the last 32 reduction columns never multiplied. Decoding such a package fails the test on all 8,192 lanes. Device-verified on the 16-inch M1 Max at this head: packs rebuilt against the real Qwen4 gate, up and down weights pass the per-stage parity check at maxdiff <= 4.9e-4 on all 12 programs (8 K-split and 4 N-split matvecs).
+
 ## 2026-12-02
 
 - Fix the H13 reference's signed zeros for `maximum`, `minimum` and relu: the engine returns +0 for every zero result (measured lane by lane on the 13-inch M1; subnormals are kept), where `tools/h13_reference.py` followed Python's operand order and could return -0. The reference now applies the unsigned-zero rule it already had for `mul` (`receipts/2026-12-02-h13-signed-zero`). The runner's compare is by value, so no previous gate changes verdict; bit-level checks against the reference now hold for these ops.
