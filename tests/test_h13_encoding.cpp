@@ -269,6 +269,43 @@ void checkMatvecValidation() {
     rejects([&] { ane::h13::encodeMatvec(256, nullptr, weights.size(), true); });
 }
 
+void checkMatvecInterleavePlaneOrder() {
+    // Above 128 rows the multi-descriptor family keeps the constant planes
+    // in source order; the base-16 digit reversal only applies at
+    // rows <= 128. Measured on-device against {256,2048,2048} probes.
+    constexpr std::uint32_t columns = 512, reduction = 16, group = 16;
+    const auto weight16 = [](std::uint32_t column, std::uint32_t index) {
+        return static_cast<std::uint16_t>(column * 64 + index);
+    };
+    std::vector<std::uint8_t> weights(columns * reduction * 2);
+    for (std::uint32_t column = 0; column != columns; ++column)
+        for (std::uint32_t index = 0; index != reduction; ++index) {
+            const auto at = (column * reduction + index) * 2;
+            const auto value = weight16(column, index);
+            weights[at] = static_cast<std::uint8_t>(value);
+            weights[at + 1] = static_cast<std::uint8_t>(value >> 8);
+        }
+    const auto planeOffset = [](std::uint32_t plane, std::uint32_t lane,
+                                std::uint32_t index) {
+        return static_cast<std::size_t>(
+            (plane * reduction * group + lane) * 2 + index * group * 2);
+    };
+    const ane::h13::MatmulShape wide{256, reduction, columns,
+                                     false, true, false};
+    const auto widePacked = ane::h13::packMatvecWeights(
+        wide, weights.data(), weights.size());
+    assert(le16(widePacked, planeOffset(0, 0, 0)) == weight16(0, 0));
+    assert(le16(widePacked, planeOffset(2, 0, 0)) == weight16(32, 0));
+    assert(le16(widePacked, planeOffset(17, 3, 5)) == weight16(16 * 17 + 3, 5));
+    assert(le16(widePacked, planeOffset(31, 15, 15)) == weight16(511, 15));
+    const ane::h13::MatmulShape narrow{128, reduction, columns,
+                                       false, true, false};
+    const auto narrowPacked = ane::h13::packMatvecWeights(
+        narrow, weights.data(), weights.size());
+    assert(le16(narrowPacked, planeOffset(4, 0, 0)) == weight16(32, 0));
+    assert(le16(narrowPacked, planeOffset(3, 3, 5)) == weight16(16 * 17 + 3, 5));
+}
+
 void checkEncoderLinearEnvelopeHole() {
     using ane::h13::BinaryOperation;
     using ane::h13::supportsElementwise;
@@ -399,6 +436,7 @@ int main() {
     checkMatvec(256);
     checkMatvec(512);
     checkMatvecValidation();
+    checkMatvecInterleavePlaneOrder();
     checkEncoderLinearEnvelopeHole();
     checkAttentionBatchedEnvelope();
     checkEncoderUnaryEnvelope();

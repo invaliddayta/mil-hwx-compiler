@@ -1120,8 +1120,12 @@ static std::vector<std::uint8_t> packMatvecInterleave(
     std::vector<std::uint8_t> packed(weightBytes);
     for (std::uint32_t column = 0; column != columns; ++column) {
         const std::uint32_t plane = column / group;
+        // Above 128 rows the multi-descriptor family keeps planes in source
+        // order (measured on-device, {256,2048,2048} and {512,2048,2048});
+        // below it the order reverses base-16 digits.
         const std::uint32_t destinationPlane =
-            (plane % 16) * (groups / 16) + plane / 16;
+            rows > 128 ? plane
+                       : (plane % 16) * (groups / 16) + plane / 16;
         std::size_t destination =
             (static_cast<std::size_t>(destinationPlane) * reduction *
                  group + column % group) * 2;
