@@ -30,6 +30,13 @@ std::uint16_t le16(const std::vector<std::uint8_t> &bytes, std::size_t offset) {
            static_cast<std::uint16_t>(bytes.at(offset + 1)) << 8;
 }
 
+std::uint32_t le32(const std::vector<std::uint8_t> &bytes, std::size_t offset) {
+    std::uint32_t value = 0;
+    for (std::size_t i = 0; i != 4; ++i)
+        value |= static_cast<std::uint32_t>(bytes.at(offset + i)) << (8 * i);
+    return value;
+}
+
 constexpr std::uint32_t streamHeader(std::uint32_t address,
                                      std::uint32_t words) {
     return ((words - 1) << 26) | address;
@@ -306,6 +313,48 @@ void checkMatvecInterleavePlaneOrder() {
     assert(le16(narrowPacked, planeOffset(3, 3, 5)) == weight16(16 * 17 + 3, 5));
 }
 
+void checkMatmulSubsetEnvelope() {
+    // {S,2048,1024} trims the 9-descriptor {S,2048,2048} envelope to
+    // prologue + 3 compute descriptors + the flagged tail re-based into
+    // slot 4; verified against hardware parity on-device at S=256/512.
+    // The output DMA words scale with rows*columns*2, not columns*512.
+    for (const std::uint32_t rows : {256u, 512u, 144u}) {
+        std::vector<std::uint8_t> weights(1024 * 2048 * 2);
+        const ane::h13::MatmulShape shape{rows, 2048, 1024, false, true,
+                                        false};
+        const auto program = ane::h13::encodeMatmulParity(
+            shape, weights.data(), weights.size());
+        assert(program.taskCount == 5);
+        std::vector<std::size_t> offsets;
+        for (std::size_t offset = 0;;) {
+            offsets.push_back(offset);
+            const auto next = le32(program.task, offset + 28);
+            if (!next) break;
+            offset = next;
+            assert(offsets.size() <= program.taskCount);
+        }
+        assert(offsets.size() == program.taskCount);
+        const std::size_t tail = offsets.back();
+        assert(tail + 628 == program.task.size());
+        assert((le32(program.task, tail) & 0xff000000u) == 0x03000000u);
+        assert((le32(program.task, tail) & 0x00ffffffu) == 4);
+        assert(le32(program.task, tail + 29 * 4) == 3 * 0x100000);
+        assert(le32(program.task, tail + 44 * 4) ==
+               3 * 0x100000 + 15 * 0x10000);
+        assert(le32(program.task, tail + 151 * 4) == 3 * 0x200);
+        for (std::size_t index = 1; index != 5; ++index) {
+            const auto at = offsets[index];
+            assert(le32(program.task, at + 152 * 4) == 1024 * rows * 2);
+            assert(le32(program.task, at + 153 * 4) == 1024 * 2);
+            assert(le32(program.task, at + 154 * 4) == 1024 * rows * 2);
+            assert(le32(program.task, at + 155 * 4) == 1024 * rows * 2);
+        }
+        assert(program.constants.size() == 1024 * 2048 * 2);
+        assert(program.constantOffsetBytes >= program.task.size());
+        assert(program.constantOffsetBytes % 64 == 0);
+    }
+}
+
 void checkEncoderLinearEnvelopeHole() {
     using ane::h13::BinaryOperation;
     using ane::h13::supportsElementwise;
@@ -437,6 +486,7 @@ int main() {
     checkMatvec(512);
     checkMatvecValidation();
     checkMatvecInterleavePlaneOrder();
+    checkMatmulSubsetEnvelope();
     checkEncoderLinearEnvelopeHole();
     checkAttentionBatchedEnvelope();
     checkEncoderUnaryEnvelope();

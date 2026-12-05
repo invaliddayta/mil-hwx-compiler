@@ -1102,8 +1102,29 @@ Program encodeMatvec(std::uint32_t reduction, const std::uint8_t *weights,
             std::move(relocations)};
 }
 
+/// Multi-descriptor envelope templates dedicate one compute descriptor to
+/// every 256 output columns, a prologue first and a flagged tail last. A
+/// narrower column count is then the prologue plus the leading descriptors
+/// with the tail transplanted over the final slot; measured on-device at
+/// {256,2048,1024} and {512,2048,1024}.
+const OracleMatmulTemplate *matmulSubsetTemplate(MatmulShape shape) {
+    if (shape.runtimeWeight || !shape.columns || shape.columns % 256)
+        return nullptr;
+    for (const auto &candidate : kMatmulEnvelopeTasks)
+        if (candidate.rows == shape.rows &&
+            candidate.reduction == shape.reduction &&
+            candidate.transposeX == shape.transposeX &&
+            candidate.transposeY == shape.transposeY &&
+            !candidate.runtimeWeight && candidate.taskCount > 1 &&
+            candidate.columns == 256 * (candidate.taskCount - 1) &&
+            shape.columns < candidate.columns)
+            return &candidate;
+    return nullptr;
+}
+
 bool supportsMatmulParity(MatmulShape shape) {
-    return matmulTemplate(shape) || matvecTemplate(shape);
+    return matmulTemplate(shape) || matmulSubsetTemplate(shape) ||
+           matvecTemplate(shape);
 }
 
 /// Apple's interleave itself, shared by the matmul and rank-3 linear
@@ -1158,11 +1179,56 @@ std::vector<std::uint8_t> packMatvecWeights(MatmulShape shape,
                                 weights, weightBytes);
 }
 
+/// Trims a multi-descriptor template's task stream to `columns / 256`
+/// compute descriptors: leading descriptors verbatim, the tail's flags
+/// transplanted, and the per-descriptor output-width words rescaled.
+static std::vector<std::uint8_t> matmulSubsetTask(
+    const OracleMatmulTemplate &source, std::uint32_t columns,
+    std::uint32_t rows) {
+    std::vector<std::uint8_t> task =
+        taskBytesFor(source.words, source.wordCount);
+    std::vector<std::size_t> offsets;
+    for (std::size_t offset = 0;;) {
+        offsets.push_back(offset);
+        const auto next = loadLE32(task, offset + 28);
+        if (!next) break;
+        offset = next;
+    }
+    if (offsets.size() != source.taskCount)
+        throw std::invalid_argument("H13 matmul subset: malformed task stream");
+    const std::uint32_t kept = columns / 256;
+    const std::size_t tail = offsets.back();
+    // A descriptor's size word describes the next descriptor in the chain;
+    // the flagged tail's own word is a terminator, so its size is whatever
+    // the stream leaves behind.
+    const std::size_t tailSize = task.size() - tail;
+    std::vector<std::uint8_t> out(task.begin(),
+                                 task.begin() + offsets[kept]);
+    out.insert(out.end(), task.begin() + tail, task.begin() + tail + tailSize);
+    for (std::uint32_t index = 1; index <= kept; ++index) {
+        const std::size_t at = offsets[index];
+        // The output DMA span is columns*rows*2 bytes; w153 is the
+        // column-pitch word and carries no row factor.
+        storeLE32(out, at + 152 * 4, columns * rows * 2);
+        storeLE32(out, at + 153 * 4, columns * 2);
+        storeLE32(out, at + 154 * 4, columns * rows * 2);
+        storeLE32(out, at + 155 * 4, columns * rows * 2);
+    }
+    const std::size_t at = offsets[kept];
+    storeLE32(out, at, (loadLE32(out, at) & 0xff000000u) | kept);
+    for (std::uint32_t plane = 0; plane != 16; ++plane)
+        storeLE32(out, at + (29 + plane) * 4,
+                  (kept - 1) * 0x100000 + plane * 0x10000);
+    storeLE32(out, at + 151 * 4, (kept - 1) * 0x200);
+    return out;
+}
+
 Program encodeMatmulParity(MatmulShape shape, const std::uint8_t *weights,
                            std::size_t weightBytes) {
     const auto *envelope = matmulTemplate(shape);
-    const auto *legacy = envelope ? nullptr : matvecTemplate(shape);
-    if (!envelope && !legacy)
+    const auto *subset = envelope ? nullptr : matmulSubsetTemplate(shape);
+    const auto *legacy = envelope || subset ? nullptr : matvecTemplate(shape);
+    if (!envelope && !subset && !legacy)
         throw std::invalid_argument(
             "H13 matmul geometry is outside the decoded parity envelope");
     Program program;
@@ -1186,16 +1252,24 @@ Program encodeMatmulParity(MatmulShape shape, const std::uint8_t *weights,
                              : matvecTensor(5, shape.rows, shape.reduction)};
     }
     program.output = matvecTensor(4, shape.rows, shape.columns);
-    program.task = envelope
-        ? taskBytesFor(envelope->words, envelope->wordCount)
-        : taskBytesFor(legacy->words, legacy->wordCount);
-    program.firstTaskBytes = envelope ? envelope->firstTaskBytes
-                                      : legacy->firstTaskBytes;
-    program.taskCount = envelope ? envelope->taskCount : legacy->taskCount;
-    program.constantOffsetBytes = envelope ? envelope->constantOffsetBytes
-                                           : legacy->constantOffsetBytes;
-    program.scratchAllocationBytes = envelope
-        ? envelope->scratchAllocationBytes : legacy->scratchAllocationBytes;
+    if (legacy) {
+        program.task = taskBytesFor(legacy->words, legacy->wordCount);
+        program.firstTaskBytes = legacy->firstTaskBytes;
+        program.taskCount = legacy->taskCount;
+        program.constantOffsetBytes = legacy->constantOffsetBytes;
+        program.scratchAllocationBytes = legacy->scratchAllocationBytes;
+        return program;
+    }
+    const auto *source = envelope ? envelope : subset;
+    program.task =
+        subset ? matmulSubsetTask(*subset, shape.columns, shape.rows)
+               : taskBytesFor(source->words, source->wordCount);
+    program.firstTaskBytes = source->firstTaskBytes;
+    program.taskCount = subset ? shape.columns / 256 + 1 : source->taskCount;
+    program.constantOffsetBytes =
+        subset ? (program.task.size() + 0x3f) & ~static_cast<std::size_t>(0x3f)
+               : source->constantOffsetBytes;
+    program.scratchAllocationBytes = source->scratchAllocationBytes;
     return program;
 }
 
