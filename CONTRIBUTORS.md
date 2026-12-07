@@ -3,7 +3,7 @@
 <!-- BEGIN GENERATED CONTRIBUTORS (contributors.yml; do not hand-edit) -->
 
 - [@emirb](https://github.com/emirb)
-- [@invaliddayta](https://github.com/invaliddayta)
+- [@joshuaswarren](https://github.com/joshuaswarren)
 - [@maderix](https://github.com/maderix)
 
 _Linked GitHub accounts only. Anonymous (unlinked) commit authors are
