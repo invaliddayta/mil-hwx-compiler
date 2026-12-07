@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <exception>
+#include <vector>
 
 static BOOL reject(ANEDiagnosticEngine *diagnostics, NSString *message,
                    ANEGraphOperation *operation = nil,
@@ -1051,11 +1052,13 @@ static BOOL compileH18GLut(ANEGraphFunction *function, ANEGraphOperation *op,
 }
 
 /// H18G lowers one matmul, one same-shape add, or one linear (biased or not)
-/// whose working width is the proven 256. Each (row, column tile) pair emits one
-/// ANEP pack that is byte-for-byte the device-proven 256 matvec program for the
-/// matvec half, and one oracle 256-elementwise-add pack per tile for adds and
-/// linear biases; the driver runs the programs independently and their
-/// 256-wide outputs concatenate into the full result.
+/// whose reduction and tile geometry match a supported pack shape. Each (row,
+/// column tile) pair emits one ANEP matvec program — byte-for-byte the
+/// device-proven 256x256 pack at K=256, or the oracle-synthesized K=1024/N=64
+/// pack under MIL_HWXC_H18G_EXPERIMENTAL_MATVEC — and one oracle
+/// 256-elementwise-add pack per tile for adds and linear biases; the driver
+/// runs the programs independently and their N-wide outputs concatenate into
+/// the full result.
 static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *operations,
                         ANEGraphFunction *function, NSData *input, NSURL *modelRoot,
                         NSURL *directory, ANEDiagnosticEngine *diagnostics,
@@ -1081,20 +1084,39 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     ANEGraphValue *bias = linear ? op.operands[@"bias"].value : nil;
     if (operations.count != 1 || (!linear && ![op.operationName isEqualToString:@"matmul"]) ||
         function.inputs.count != 1 || x != function.inputs[0])
-        return reject(diagnostics, @"H18G lowers one fp16 matmul or biased/bias-free linear whose reduction is 256 and whose columns tile by 256",
+        return reject(diagnostics, @"H18G lowers one fp16 matmul or biased/bias-free linear whose reduction is 256 or 1024 and whose columns tile by the pack width",
                       op, @"h18g.unsupported-program");
     if (linear && bias && (!constantValue(bias) || !fp16Tensor(bias) ||
         bias.type.shape.count != 1))
         return reject(diagnostics,
             @"H18G linear needs a constant rank-1 fp16 bias",
             op, @"h18g.unsupported-program");
-    // The leading (row) dimensions flatten into one 256-vector per program; the
-    // result must keep them and tile its last dimension by the proven 256.
+    // The leading (row) dimensions flatten into one K-vector per program; the
+    // result must keep them and tile its last dimension by the pack width N.
+    // (256,256) is the device-proven geometry; (1024,64) is synthesized from
+    // the h18 mask-oracle field rules and needs the experimental flag until a
+    // pack proves out on the engine.
     NSArray<NSNumber *> *xShape = x.type.shape, *yShape = op.results[0].type.shape;
     if (!fp16Tensor(x) || !fp16Tensor(op.results[0]) || xShape.count < 2 || xShape.count > 4 ||
-        yShape.count != xShape.count || ![xShape.lastObject isEqualToNumber:@(width)])
-        return reject(diagnostics, @"H18G requires an fp16 x whose last dimension is 256",
+        yShape.count != xShape.count)
+        return reject(diagnostics, @"H18G requires an fp16 x whose last dimension is a supported reduction",
                       op, @"h18g.unsupported-program");
+    const NSUInteger kdim = xShape.lastObject.unsignedIntegerValue;
+    NSUInteger ndim;
+    if (kdim == width) {
+        ndim = width;
+    } else if (kdim == 1024) {
+        const char *experimental = std::getenv("MIL_HWXC_H18G_EXPERIMENTAL_MATVEC");
+        if (!experimental || std::strcmp(experimental, "1") != 0)
+            return reject(diagnostics,
+                @"H18G matvec with reduction 1024 emits the unproven K=1024/N=64 pack "
+                @"(set MIL_HWXC_H18G_EXPERIMENTAL_MATVEC=1 to emit it for device bring-up)",
+                op, @"h18g.unsupported-program");
+        ndim = 64;
+    } else {
+        return reject(diagnostics, @"H18G requires an fp16 x whose last dimension is 256 or 1024",
+                      op, @"h18g.unsupported-program");
+    }
     NSUInteger rows = 1;
     for (NSUInteger i = 0; i + 1 < xShape.count; ++i) {
         if (![xShape[i] isEqualToNumber:yShape[i]])
@@ -1108,10 +1130,12 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                                  op, @"h18g.unsupported-program");
     }
     const NSUInteger columns = yShape.lastObject.unsignedIntegerValue;
-    if (!columns || columns % width || !yShape.lastObject.unsignedIntegerValue)
-        return reject(diagnostics, @"H18G requires the result's last dimension to tile by 256",
+    if (!columns || columns % ndim)
+        return reject(diagnostics, [NSString stringWithFormat:
+            @"H18G requires the result's last dimension to tile by %lu",
+            (unsigned long)ndim],
                       op, @"h18g.unsupported-program");
-    const NSUInteger tiles = columns / width;
+    const NSUInteger tiles = columns / ndim;
     if (rows * tiles * (bias ? 2 : 1) > maxPrograms)
         return reject(diagnostics, @"H18G emits at most 64 programs per package",
                       op, @"h18g.unsupported-program");
@@ -1125,16 +1149,19 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     NSArray<NSNumber *> *wShape = weights.type.shape;
     if (!flags || !constantValue(weights) || !fp16Tensor(weights) || wShape.count != 2 ||
         ![wShape[transposeY ? 0 : 1] isEqualToNumber:@(columns)] ||
-        ![wShape[transposeY ? 1 : 0] isEqualToNumber:@(width)])
+        ![wShape[transposeY ? 1 : 0] isEqualToNumber:@(kdim)])
         return reject(diagnostics, @"H18G requires a constant rank-2 fp16 weight matching its transpose flag",
                       op, @"h18g.unsupported-program");
-    if (input.length != rows * vectorBytes)
+    if (bias && ndim != width)
+        return reject(diagnostics, @"H18G linear bias requires the 256-column pack geometry",
+                      op, @"h18g.unsupported-program");
+    if (input.length != rows * kdim * 2)
         return reject(diagnostics, [NSString stringWithFormat:
-            @"H18G requires %lu input bytes in little-endian fp16 order (one %d-byte row vector per program)",
-            (unsigned long)(rows * vectorBytes), (int)vectorBytes],
+            @"H18G requires %lu input bytes in little-endian fp16 order (one %lu-byte row vector per program)",
+            (unsigned long)(rows * kdim * 2), (unsigned long)(kdim * 2)],
                       op, @"h18g.invalid-input");
     NSData *data = [ANEBlobResolver loadConstantForOperation:weights.producer
-        expectedBytes:tiles * weightBytes modelRoot:modelRoot diagnostics:diagnostics];
+        expectedBytes:columns * kdim * 2 modelRoot:modelRoot diagnostics:diagnostics];
     if (!data) return NO;
     const uint16_t *biasBits = nullptr;
     NSData *biasData;
@@ -1148,48 +1175,50 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     const uint16_t *xBits = static_cast<const uint16_t *>(input.bytes);
     NSMutableArray<NSData *> *payloads = [NSMutableArray arrayWithCapacity:rows * tiles * 2];
     NSMutableArray<NSDictionary *> *programs = [NSMutableArray arrayWithCapacity:rows * tiles * 2];
+    const NSUInteger slabBytes = matvecPackBytes(kdim, ndim);
+    std::vector<uint16_t> slab(kdim * ndim);
     for (NSUInteger row = 0; row < rows; ++row) {
         for (NSUInteger tile = 0; tile < tiles; ++tile) {
-            // Slice the [256, columns] slab for this tile into the row-major
-            // [256,256] weight the proven encoder packs (transposing first for
-            // the [columns,256] layouts).
-            std::array<uint16_t, width * width> slab;
-            for (std::size_t k = 0; k < width; ++k)
-                for (std::size_t n = 0; n < width; ++n)
-                    slab[k * width + n] = transposeY
-                        ? source[(tile * width + n) * width + k]
-                        : source[k * columns + tile * width + n];
-            NSMutableData *pack = [NSMutableData dataWithLength:packBytes];
-            encode(static_cast<uint8_t *>(pack.mutableBytes),
-                   static_cast<const uint8_t *>(input.bytes) + row * vectorBytes,
-                   reinterpret_cast<const uint8_t *>(slab.data()));
+            // Slice the [K, columns] slab for this tile into the row-major
+            // [K,N] weight the encoder packs (transposing first for the
+            // [columns,K] layouts).
+            for (std::size_t k = 0; k < kdim; ++k)
+                for (std::size_t n = 0; n < ndim; ++n)
+                    slab[k * ndim + n] = transposeY
+                        ? source[(tile * ndim + n) * kdim + k]
+                        : source[k * columns + tile * ndim + n];
+            NSMutableData *pack = [NSMutableData dataWithLength:slabBytes];
+            encodeMatvec(static_cast<uint8_t *>(pack.mutableBytes),
+                         static_cast<const uint8_t *>(input.bytes) + row * kdim * 2,
+                         reinterpret_cast<const uint8_t *>(slab.data()), kdim, ndim);
             [payloads addObject:pack];
             [programs addObject:@{
                 @"file": [NSString stringWithFormat:@"program-%lu.anep",
                           (unsigned long)(programs.count)],
                 @"kind": @"matvec",
                 @"row": @(row), @"columnTile": @(tile),
-                @"inputByteOffset": @(row * vectorBytes),
-                @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
-                @"bytes": @(packBytes), @"taskDescriptors": @(taskCount),
+                @"inputByteOffset": @(row * kdim * 2),
+                @"outputColumns": @[@(tile * ndim), @((tile + 1) * ndim)],
+                @"bytes": @(slabBytes), @"taskDescriptors": @(taskCount),
             }];
             if (biasBits) {
                 // The bias-add pack for this tile. Its first input is the
                 // matvec's fp16 output for the tile, computed here with the
                 // engine's round-half-away conversion so the pack's embedded
-                // operand equals what a live matvec run produces.
+                // operand equals what a live matvec run produces. Biased
+                // linear is rejected unless ndim == width above.
                 std::array<uint16_t, width> tileOut;
-                for (std::size_t n = 0; n < width; ++n) {
+                for (std::size_t n = 0; n < ndim; ++n) {
                     float sum = 0;
-                    for (std::size_t k = 0; k < width; ++k)
-                        sum += floatFromFp16(xBits[row * width + k]) *
-                               floatFromFp16(slab[k * width + n]);
+                    for (std::size_t k = 0; k < kdim; ++k)
+                        sum += floatFromFp16(xBits[row * kdim + k]) *
+                               floatFromFp16(slab[k * ndim + n]);
                     tileOut[n] = fp16FromFloat(sum);
                 }
                 NSMutableData *addPack = [NSMutableData dataWithLength:addPackBytes];
                 encodeAdd(static_cast<uint8_t *>(addPack.mutableBytes),
                           reinterpret_cast<const uint8_t *>(tileOut.data()),
-                          reinterpret_cast<const uint8_t *>(biasBits + tile * width));
+                          reinterpret_cast<const uint8_t *>(biasBits + tile * ndim));
                 [payloads addObject:addPack];
                 [programs addObject:@{
                     @"file": [NSString stringWithFormat:@"program-%lu.anep",
@@ -1197,7 +1226,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                     @"kind": @"add-bias",
                     @"row": @(row), @"columnTile": @(tile),
                     @"addsBiasToProgram": @(programs.count - 1),
-                    @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
+                    @"outputColumns": @[@(tile * ndim), @((tile + 1) * ndim)],
                     @"bytes": @(addPackBytes), @"taskDescriptors": @(1),
                     @"runProg": @{@"bufs": @(bufs), @"text": @(addText),
                                   @"text_const": @(textConst)},

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "H18GAdd.inc"
 #include "H18GLut.inc"
@@ -184,6 +185,167 @@ inline void encode(std::uint8_t *out, const std::uint8_t *input, const std::uint
     writeWords(out + offsets[3], {1, 0, 0, 3, 6, outputBuffer, 7, inputBuffer, 8, kernelBuffer});
     writeWords(out + offsets[4], {1, 0, 0x18, 0, 0x20, 0, 1, 3, 0, 0, 1, 0, 0xffffffff, outputBuffer});
     writeWords(out + offsets[5], {1, 0, 0, taskCount, 0, 0, 0, 0, streamBytes});
+}
+
+// Parametric matvec pack: [1,K] x [N,K]^T -> [1,N], N in units of tileColumns.
+// Task-stream fields follow the h18 mask-oracle rules (w82 decode,
+// research/oracles/h18/h18mv_mask_m1_*):
+//   - K == 256 keeps the proven short task0; any other K writes K into the
+//     two header record groups (oracle-verified at 32..1024).
+//   - N <= 64 selects the small-N variant: task1 gains the three-register ne
+//     descriptor (extra 0x4904 word on H18G), header[1] stays zero, the
+//     common-block 0x3c word is 0x10200004, and 0x40 is N/32.
+//   - N >= 256 uses the standard ne pair; 0x3c is 0x10211104 (or 0x10244404
+//     at N == 1024); header[1] = W/64KiB + W/1MiB for weight bytes W = K*N*2.
+//   - the kernel DMA ramp is 16 tiles of K*N*2/16 bytes; the [1,1024]x[64,1024]
+//     pack reuses the proven 0x2000 stride because K*N*2 is the same 128 KiB.
+// The 0x3c/0x40 and ne-record rules between the sampled grid points are
+// interpolations; on-device proof exists at (K,N) = (256,256) only.
+inline bool matvecShapeSupported(std::size_t kdim, std::size_t ndim) {
+    if (ndim % tileColumns || !ndim || ndim > 1024) return false;
+    if (!kdim || kdim > 4096) return false;
+    return true;
+}
+
+inline std::size_t matvecStreamBytes(std::size_t kdim, std::size_t ndim) {
+    const std::size_t task0 = 9 + (kdim == width ? 35 : 37);
+    std::size_t task1 = 99;
+    if (ndim <= 64) task1 += 1;              // third ne-descriptor word
+    if (ndim == 16) task1 -= 1;              // 0x1c dim word dropped
+    return 16 + (task0 + task1) * 4;
+}
+
+inline std::size_t matvecWeightBytes(std::size_t kdim, std::size_t ndim) {
+    return kdim * ndim * 2;
+}
+
+inline std::size_t matvecPackBytes(std::size_t kdim, std::size_t ndim) {
+    const std::size_t sec1 = 0x208 + detail::ioCount * 0x30;
+    const std::size_t stream = matvecStreamBytes(kdim, ndim);
+    std::size_t offset = (1 + detail::sectionIds.size() + detail::ioCount) * 0x20;
+    offset += (sec1 + 15) & ~std::size_t{15};
+    offset += (surfaceBytes + matvecWeightBytes(kdim, ndim) + 15) & ~std::size_t{15};
+    offset += (stream + 15) & ~std::size_t{15};
+    offset += (0x410 + 15) & ~std::size_t{15};
+    offset += (0x38 + 15) & ~std::size_t{15};
+    offset += (0x28 + 15) & ~std::size_t{15};
+    return offset + surfaceBytes;
+}
+
+// weights: row-major [K,N] fp16 slab (the driver transposes the ty1 [N,K]
+// layout before packing); input: K fp16 little-endian.
+inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
+                         const std::uint8_t *weights, std::size_t kdim,
+                         std::size_t ndim) {
+    using namespace detail;
+    const std::size_t wBytes = matvecWeightBytes(kdim, ndim);
+    const std::size_t inBytes = kdim * 2;
+    const std::size_t sec1 = 0x208 + ioCount * 0x30;
+    const std::size_t streamB = matvecStreamBytes(kdim, ndim);
+    const std::size_t secB[6] = {sec1, surfaceBytes + wBytes, streamB, 0x410, 0x38, 0x28};
+    std::size_t offs[7] = {(1 + sectionIds.size() + ioCount) * recordBytes};
+    for (std::size_t i = 0; i < 6; ++i)
+        offs[i + 1] = offs[i] + ((secB[i] + 15) & ~std::size_t{15});
+    const std::size_t total = offs[6] + surfaceBytes;
+
+    writeWords(out, {0x50454e41, 1, sectionIds.size(), ioCount,
+                     static_cast<std::uint32_t>(total)});
+    auto *record = out + recordBytes;
+    for (std::size_t i = 0; i < sectionIds.size(); ++i, record += recordBytes) {
+        put32(record, sectionIds[i]);
+        put32(record + 8, secB[i]);
+        put32(record + 16, offs[i]);
+    }
+    writeWords(record, {outputBuffer, 1, surfaceBytes});
+    writeWords(record + recordBytes, {inputBuffer, 0, surfaceBytes, 0,
+                                      static_cast<std::uint32_t>(offs[6]), 0, surfaceBytes});
+    std::memcpy(out + offs[6], input, inBytes);
+
+    auto *generic = out + offs[0];
+    writeWords(generic, {1, 0x10});
+    put32(generic + 0x204, ioCount);
+    writeWords(generic + 0x208, {1, inputBuffer, 0, 0, 1, 0, 0, 0, surfaceBytes, 0, 0xffff});
+    writeWords(generic + 0x238, {1, outputBuffer, 1, 0, 2, 0, 0, 0, surfaceBytes, 0, 0xffff});
+
+    auto *coefficients = out + offs[1] + surfaceBytes;
+    for (std::size_t n = 0; n < ndim; n += tileColumns) {
+        for (std::size_t k = 0; k < kdim; ++k) {
+            std::memcpy(coefficients, weights + (k * ndim + n) * 2, tileColumns * 2);
+            coefficients += tileColumns * 2;
+        }
+    }
+
+    // task0: weight DMA-in
+    std::vector<std::uint32_t> words;
+    const std::size_t task0 = 9 + (kdim == width ? 35 : 37);
+    words.push_back(static_cast<std::uint32_t>(task0) << 16);
+    words.insert(words.end(), {0, 0x68, 0, 0x68, 0, 0, 1, 0x50001});
+    if (kdim == width) {
+        words.insert(words.end(), {0x8002, 1, 1});
+        words.insert(words.end(), {0x89b08006, 1, 1, 0x14000, 1, 0x10200000, 0, 0x200000});
+    } else {
+        words.insert(words.end(), {0x10001, static_cast<std::uint32_t>(kdim), 1, 1});
+        words.insert(words.end(), {0x93618005, static_cast<std::uint32_t>(kdim), 1, 1,
+                                   0x14000, 1, 0x10200000, 0, 0x200000});
+    }
+    words.insert(words.end(), {0x80011340, 0x21, 0xce});
+    words.insert(words.end(), {0x135c, 0x3211});
+    words.insert(words.end(), {0x9041, 0x500172, 0x500130});
+    const std::uint32_t l2tail = static_cast<std::uint32_t>(
+        kdim * 2 < 0x100 ? kdim * 2 : 0x100);
+    words.insert(words.end(), {0xd0079044, static_cast<std::uint32_t>(kdim) * 16,
+                               l2tail, l2tail, l2tail, l2tail, 0x500170, 0x10});
+    words.insert(words.end(), {peScatter, 0x103c0c, 0x3c00});
+    words.insert(words.end(), {0x23809346, 0, 0});
+    words.insert(words.end(), {0x22001344, 0});
+
+    // task1: compute + output
+    const std::size_t task1 = streamB / 4 - 4 - task0;
+    words.push_back(static_cast<std::uint32_t>(task1) << 16 | 1);
+    const std::uint32_t hdr1 =
+        ndim <= 64 ? 0 : static_cast<std::uint32_t>(wBytes / 0x10000 + wBytes / 0x100000);
+    words.insert(words.end(), {hdr1, 0x04000000, 0, 0xfff860, 0, 0, 0, 0x50009});
+    words.insert(words.end(), {0xffc01540, 0x202c0});
+    for (int i = 0; i < 9; ++i) words.push_back(0x10021);
+    words.push_back(0x31551);
+    for (int i = 0; i < 7; ++i) words.push_back(0x10021);
+    words.push_back(0x000f1559);
+    const std::uint32_t stride = static_cast<std::uint32_t>(wBytes / 16);
+    for (std::size_t i = 1; i < 16; ++i) words.push_back(i * stride);
+    for (std::size_t i = 0; i < 16; ++i) words.push_back(stride);
+    words.insert(words.end(), {0x10001, 1, 1, static_cast<std::uint32_t>(kdim)});
+    if (ndim == 16) {
+        words.insert(words.end(), {0x93408005, 1, 1, 1, 0x10200004, 0, 0x200000});
+    } else {
+        const std::uint32_t w3c =
+            ndim == 1024 ? 0x10244404 : (ndim <= 64 ? 0x10200004 : 0x10211104);
+        words.insert(words.end(), {0x93418005, 1, 1, static_cast<std::uint32_t>(ndim), 1,
+                                   w3c, static_cast<std::uint32_t>(ndim / 32 > 4 ? 4 : ndim / 32),
+                                   0x200000});
+    }
+    words.insert(words.end(), {0x80041041, 0x120, 0x10});
+    words.insert(words.end(), {0x9052, 0x14a, static_cast<std::uint32_t>(kdim) * 16});
+    if (ndim <= 64) {
+        words.insert(words.end(), {0x80049241, 0x10000082, 0x103c00, 0x3c00});
+    } else {
+        words.insert(words.end(), {peScatter, 0x8103c00, 0x3c00});
+    }
+    words.insert(words.end(), {0xc0001440, 0x01010021, 0xf0003211});
+    words.insert(words.end(), {0x83119640, 0x12, 0xa000a0, 0x100e0, 0, 0x7f0000, 0x20010701});
+    words.insert(words.end(), {0x24009544, 0, 0});
+    words.insert(words.end(), {0x23009444, 0, 0});
+    words.insert(words.end(), {0x22001442, 0});
+
+    auto *stream = out + offs[2] + 16;
+    for (auto w : words) {
+        put32(stream, w);
+        stream += 4;
+    }
+
+    writeWords(out + offs[3], {1, 0, 0, 3, 6, outputBuffer, 7, inputBuffer, 8, kernelBuffer});
+    writeWords(out + offs[4], {1, 0, 0x18, 0, 0x20, 0, 1, 3, 0, 0, 1, 0, 0xffffffff, outputBuffer});
+    writeWords(out + offs[5], {1, 0, 0, taskCount, 0, 0, 0, 0,
+                               static_cast<std::uint32_t>(streamB)});
 }
 
 // The 256-wide elementwise add pack: sections {1,2,3,4,5,7} carry the oracle

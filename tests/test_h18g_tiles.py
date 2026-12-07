@@ -1,9 +1,12 @@
-"""H18G tiled matmul and linear: every (row, 256-column tile) pair emits one
-ANEP pack that shares the device-proven 256 matvec layout. The test untiles
-each pack's coefficient region back to the weight slab and the input surface
-back to the row vector, checks the manifest's row/tile mapping, and covers the
-refusals (reduction other than 256, biased linear, non-256-tiled columns)."""
+"""H18G tiled matmul and linear: every (row, column tile) pair emits one ANEP
+pack — the device-proven 256x256 matvec at reduction 256, or the oracle-
+synthesized K=1024/N=64 pack under MIL_HWXC_H18G_EXPERIMENTAL_MATVEC. The test
+untiles each pack's coefficient region back to the weight slab and the input
+surface back to the row vector, checks the manifest's row/tile mapping and the
+k1024_n64 task-stream fields, and covers the refusals (unsupported reduction,
+biased linear, non-tiled columns)."""
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -73,17 +76,17 @@ def sections(pack):
         struct.unpack_from("<I4xQQ", pack, 0x20 + i * 0x20) for i in range(nsec))}
 
 
-def until_weights(pack):
-    """Invert the encoder's column-tile weight packing into [256,256] fp16 words."""
+def until_weights(pack, kdim=W, ndim=W):
+    """Invert the encoder's column-tile weight packing into a [K,N] fp16 slab."""
     size, offset = sections(pack)[2]
     coeff = pack[offset + SURFACE:offset + size]
-    assert len(coeff) == W * W * 2
-    slab = [0] * (W * W)
+    assert len(coeff) == kdim * ndim * 2
+    slab = [0] * (kdim * ndim)
     pos = 0
-    for n0 in range(0, W, 16):
-        for k in range(W):
+    for n0 in range(0, ndim, 16):
+        for k in range(kdim):
             for t in range(16):
-                slab[k * W + n0 + t] = struct.unpack_from("<H", coeff, pos)[0]
+                slab[k * ndim + n0 + t] = struct.unpack_from("<H", coeff, pos)[0]
                 pos += 2
     return slab
 
@@ -162,6 +165,47 @@ def main():
         assert (root / "out-ty" / "program-0.anep").read_bytes() == \
                (root / "out-l1" / "program-0.anep").read_bytes()
         print("matmul(transpose_y) == linear: identical pack")
+
+        # The K=1024/N=64 matvec (Qwen4 shared-expert shape): gated behind
+        # MIL_HWXC_H18G_EXPERIMENTAL_MATVEC, then [1,1024] x [384,1024] emits
+        # six 64-column programs whose slabs slice the [384,1024] linear weight.
+        write_weights(root, 384, 1024)
+        (root / "xk.fp16").write_bytes(struct.pack("<1024e", *([0.5] * 1024)))
+        (root / "model.mil").write_text(
+            mil_linear("[1, 1024]", "[384, 1024]", "[1, 384]"))
+        result = compile_h18g(compiler, root, "out-gate", root / "xk.fp16")
+        assert result.returncode != 0 and "h18g.unsupported-program" in result.stderr
+        env = dict(os.environ, MIL_HWXC_H18G_EXPERIMENTAL_MATVEC="1")
+        args = [str(compiler), "--target", "H18G", "--mil", str(root / "model.mil"),
+                "--model-root", str(root), "--output", str(root / "out-kn"),
+                "--input", str(root / "xk.fp16")]
+        result = subprocess.run(args, capture_output=True, text=True, env=env)
+        assert result.returncode == 0, result.stderr
+        manifest = json.loads((root / "out-kn" / "manifest.json").read_bytes())
+        assert manifest["columnTiles"] == 6 and len(manifest["programs"]) == 6
+        source = struct.unpack("<%dH" % (384 * 1024), (root / "weights.bin").read_bytes()[128:])
+        for i, program in enumerate(manifest["programs"]):
+            tile = program["columnTile"]
+            assert program["outputColumns"] == [tile * 64, (tile + 1) * 64]
+            assert program["taskDescriptors"] == 2
+            pack = (root / "out-kn" / program["file"]).read_bytes()
+            slab = until_weights(pack, 1024, 64)
+            want = [source[(tile * 64 + n) * 1024 + k]
+                    for k in range(1024) for n in range(64)]
+            assert slab == want, (i, "k1024_n64 slab mismatch")
+            # task stream: K=1024 long task0, 100-word small-N task1 with the
+            # three-register ne descriptor and the zeroed kernel-size field.
+            _, off3 = sections(pack)[3]
+            ws = struct.unpack_from("<150I", pack, off3)
+            stream = ws[4:]
+            assert stream[0] == 0x002E0000 and stream[9] == 0x00010001
+            assert stream[10] == 1024 and stream[13] == 0x93618005
+            task1 = stream[46:]
+            assert task1[0] == 0x00640001 and task1[1] == 0
+            assert all(w == 0x2000 for w in task1[44:60])
+            ne = task1.index(0x80049241)
+            assert list(task1[ne + 1:ne + 4]) == [0x10000082, 0x103C00, 0x3C00]
+        print("linear [1,1024]x[384,1024]: 6 k1024_n64 packs, slabs + stream fields verified")
 
         # Refusals.
         (root / "model.mil").write_text(
