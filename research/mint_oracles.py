@@ -75,6 +75,26 @@ def blob(payload: bytes) -> bytes:
     return bytes(result)
 
 
+def aligned_blob(payload: bytes) -> bytes:
+    """BLOBFILE with standard aligned subheader fields and absolute offset 128."""
+    result = bytearray(128 + len(payload))
+    struct.pack_into("<II", result, 0, 1, 2)
+    struct.pack_into("<IIQQ", result, 64, 0xDEADBEEF, 1, len(payload), 128)
+    result[128:] = payload
+    return bytes(result)
+
+
+def oracle_blob(payload: bytes) -> bytes:
+    """Wrap the exact bytes Apple's oracle campaign read from `blob(payload)`.
+
+    Historical `blob(payload)` wrote `<IQQ` (unpadded), leaving payloadOffset 0
+    at chunk offset 64 so Apple's compiler read `blob(payload)[:len(payload)]`.
+    Wrap that byte window inside an aligned absolute-offset BLOBFILE so parity
+    tests satisfy strict offset validation while matching recorded oracle hashes.
+    """
+    return aligned_blob(blob(payload)[:len(payload)])
+
+
 def half_payload(elements: int) -> bytes:
     return b"\x00\x38" * elements
 

@@ -1532,7 +1532,8 @@ with tempfile.TemporaryDirectory(prefix='mil-hwx-h13-test-') as directory:
                   pad_type='same'):
         case = conv_probes.conv_case(kernel, inputs, outputs, spatial, stride,
                                      groups, bias, pad_type)
-        (root / 'weights.bin').write_bytes(case['weights'])
+        raw_payload = case['weights'][128:]
+        (root / 'weights.bin').write_bytes(oracles.oracle_blob(raw_payload))
         return case
 
     for kernel, groups, bias, pad_type, section in (
@@ -1574,6 +1575,7 @@ with tempfile.TemporaryDirectory(prefix='mil-hwx-h13-test-') as directory:
     strided_taps = conv_case(3, 64, 64, 16, 2, 1, False)
     compile_text(strided_taps['mil'], 'conv-strided-taps', success=False,
                  diagnostic='h13.conv-outside-envelope')
-    (root / 'weights.bin').write_bytes(oracles.blob(oracles.half_payload(64)))
+    (root / 'weights.bin').write_bytes(
+        oracles.aligned_blob(oracles.half_payload(64)))
 
 print('H13 MIL-to-ANEC/HWX CLI: PASS (device-free)')
