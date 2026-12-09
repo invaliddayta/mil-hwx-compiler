@@ -911,6 +911,37 @@ std::vector<std::uint8_t> packConvDepthwise(std::uint32_t taps,
     return packed;
 }
 
+struct PackedStridedConv {
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::uint32_t> planeBytes;
+};
+
+struct ConvBufferSpec {
+    std::uint32_t taps;
+    std::uint32_t reduction;
+};
+
+ConvBufferSpec validateConvBuffers(ConvShape shape, const std::uint8_t *weights,
+                                   std::size_t weightBytes,
+                                   const std::uint8_t *bias,
+                                   std::size_t biasBytes) {
+    const std::uint32_t taps = shape.kernel * shape.kernelWidth;
+    if (!shape.groups || shape.input.channels % shape.groups ||
+        shape.output.channels % shape.groups)
+        throw std::invalid_argument(
+            "H14 convolution groups must divide both channel counts");
+    const std::uint32_t reduction = shape.input.channels / shape.groups * taps;
+    if (!weights || weightBytes !=
+            static_cast<std::size_t>(shape.output.channels) * reduction * 2)
+        throw std::invalid_argument(
+            "H14 convolution requires Cout * Cin / groups * kh * kw fp16 weights");
+    if (shape.bias != (bias != nullptr) ||
+        (bias && biasBytes != static_cast<std::size_t>(shape.output.channels) * 2))
+        throw std::invalid_argument(
+            "H14 convolution bias must hold one fp16 value per output channel");
+    return {taps, reduction};
+}
+
 /// Apple's stride-2 section, which skips zero weights.
 ///
 /// A plane holds the plane's `lanes` bias halfwords when the convolution has
@@ -921,11 +952,11 @@ std::vector<std::uint8_t> packConvDepthwise(std::uint32_t taps,
 /// H13 body with the lead byte hoisted and the mask byte padded, which counts
 /// the same. Both signed zeros count as zero, so the section's size depends on
 /// the weight values.
-std::vector<std::uint8_t> packConvStrided(std::uint32_t reduction,
-                                          const std::vector<std::uint32_t> &chunks,
-                                          const std::uint8_t *weights,
-                                          const std::uint8_t *bias) {
-    std::vector<std::uint8_t> packed;
+PackedStridedConv packConvStrided(std::uint32_t reduction,
+                                  const std::vector<std::uint32_t> &chunks,
+                                  const std::uint8_t *weights,
+                                  const std::uint8_t *bias) {
+    PackedStridedConv result;
     std::uint32_t start = 0;
     for (const auto lanes : chunks) {
         const std::uint32_t padding = lanes >= 4 ? lanes / 2 - 2 : 0;
@@ -969,11 +1000,15 @@ std::vector<std::uint8_t> packConvStrided(std::uint32_t reduction,
             plane.push_back(static_cast<std::uint8_t>(count >> 8));
             plane.insert(plane.end(), body.begin(), body.end());
             plane.resize(alignUp(plane.size(), 64), 0);
-            packed.insert(packed.end(), plane.begin(), plane.end());
+            if (plane.size() > std::numeric_limits<std::uint32_t>::max())
+                throw std::invalid_argument(
+                    "H14 strided convolution plane size overflows 32 bits");
+            result.planeBytes.push_back(static_cast<std::uint32_t>(plane.size()));
+            result.bytes.insert(result.bytes.end(), plane.begin(), plane.end());
         }
         start += 16 * lanes;
     }
-    return packed;
+    return result;
 }
 
 } // namespace
@@ -985,41 +1020,29 @@ std::vector<std::uint8_t> packConvWeights(ConvShape shape,
                                           std::size_t weightBytes,
                                           const std::uint8_t *bias,
                                           std::size_t biasBytes) {
-    const std::uint32_t taps = shape.kernel * shape.kernelWidth;
-    if (!shape.groups || shape.input.channels % shape.groups ||
-        shape.output.channels % shape.groups)
-        throw std::invalid_argument(
-            "H14 convolution groups must divide both channel counts");
-    const std::uint32_t reduction = shape.input.channels / shape.groups * taps;
-    if (!weights || weightBytes !=
-            static_cast<std::size_t>(shape.output.channels) * reduction * 2)
-        throw std::invalid_argument(
-            "H14 convolution requires Cout * Cin / groups * kh * kw fp16 weights");
-    if (shape.bias != (bias != nullptr) ||
-        (bias && biasBytes != static_cast<std::size_t>(shape.output.channels) * 2))
-        throw std::invalid_argument(
-            "H14 convolution bias must hold one fp16 value per output channel");
+    const auto spec =
+        validateConvBuffers(shape, weights, weightBytes, bias, biasBytes);
     if (shape.groups == shape.input.channels &&
         shape.groups == shape.output.channels)
-        return packConvDepthwise(taps, shape.output.channels, weights, bias);
+        return packConvDepthwise(spec.taps, shape.output.channels, weights, bias);
     const auto chunks = laneChunks(shape.output.channels, laneCap(shape.input));
     if (shape.stride > 1) {
-        if (shape.groups != 1 || taps != 1 ||
+        if (shape.groups != 1 || spec.taps != 1 ||
             *std::max_element(chunks.begin(), chunks.end()) > 8)
             throw std::invalid_argument(
                 "H14 has no derived strided packing for grouped, multi-tap, or "
                 "16-lane convolutions");
-        return packConvStrided(reduction, chunks, weights, bias);
+        return packConvStrided(spec.reduction, chunks, weights, bias).bytes;
     }
     if (shape.groups > 1) {
         const std::uint32_t lanes =
             std::max<std::uint32_t>(1, shape.output.channels / 64);
-        return packConvDense(reduction,
+        return packConvDense(spec.reduction,
                              std::vector<std::uint32_t>(
                                  shape.output.channels / lanes / 16, lanes),
                              weights, bias, true);
     }
-    return packConvDense(reduction, chunks, weights, bias, false);
+    return packConvDense(spec.reduction, chunks, weights, bias, false);
 }
 
 Program encodeConvParity(ConvShape shape, const std::uint8_t *weights,
@@ -1033,11 +1056,54 @@ Program encodeConvParity(ConvShape shape, const std::uint8_t *weights,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
-    program.constants =
-        packConvWeights(shape, weights, weightBytes, bias, biasBytes);
-    if (program.constants.size() != source->constantBytes)
-        throw std::logic_error(
-            "H14 packed convolution section differs from the decoded size");
+    if (shape.stride > 1) {
+        const auto spec =
+            validateConvBuffers(shape, weights, weightBytes, bias, biasBytes);
+        const auto chunks =
+            laneChunks(shape.output.channels, laneCap(shape.input));
+        if (shape.groups != 1 || spec.taps != 1 ||
+            *std::max_element(chunks.begin(), chunks.end()) > 8)
+            throw std::invalid_argument(
+                "H14 has no derived strided packing for grouped, multi-tap, or "
+                "16-lane convolutions");
+        auto packed = packConvStrided(spec.reduction, chunks, weights, bias);
+        if (program.taskCount != 1 || packed.planeBytes.size() != 16)
+            throw std::logic_error(
+                "H14 strided convolution KDMA table requires one 16-plane task");
+        // Stride-2 convolution uses zero-skipping plane compression, so plane
+        // offsets (KDMA 0x195c..0x1994 for planes 1..15) and 64-byte aligned
+        // plane sizes (KDMA 0x1998..0x19d4 for planes 0..15) depend on the
+        // weight sparsity and must be rewritten to match the packed section.
+        const auto span = h14TaskSpan(program.taskStream, 0);
+        std::uint64_t offset = 0;
+        for (std::size_t plane = 0; plane != packed.planeBytes.size(); ++plane) {
+            if (plane != 0) {
+                if (offset > std::numeric_limits<std::uint32_t>::max())
+                    throw std::invalid_argument(
+                        "H14 strided convolution plane offset overflows 32 bits");
+                const auto offsetWord = h14RegisterOffset(
+                    program.taskStream, span.first, span.second,
+                    0x195cu + static_cast<std::uint32_t>(plane - 1) * 4u);
+                storeLE32(program.taskStream, offsetWord,
+                          static_cast<std::uint32_t>(offset));
+            }
+            const auto sizeWord = h14RegisterOffset(
+                program.taskStream, span.first, span.second,
+                0x1998u + static_cast<std::uint32_t>(plane) * 4u);
+            storeLE32(program.taskStream, sizeWord, packed.planeBytes[plane]);
+            offset += packed.planeBytes[plane];
+        }
+        if (offset != packed.bytes.size())
+            throw std::logic_error(
+                "H14 packed strided convolution size does not match plane sum");
+        program.constants = std::move(packed.bytes);
+    } else {
+        program.constants =
+            packConvWeights(shape, weights, weightBytes, bias, biasBytes);
+        if (program.constants.size() != source->constantBytes)
+            throw std::logic_error(
+                "H14 packed convolution section differs from the decoded size");
+    }
     program.inputs = {convTensor(5, shape.input)};
     program.output = convTensor(4, shape.output);
     program.scratchDescriptorWord = source->scratchDescriptorWord;
