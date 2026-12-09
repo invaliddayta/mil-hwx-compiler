@@ -616,13 +616,16 @@ static BOOL boolean(ANEGraphArgument *argument, BOOL expected) {
 }
 
 /// Matches the softmax, layer_norm, and reduction programs whose whole H14
-/// task streams are decoded from Apple oracles. `epsilon` must be the decoded
-/// 1e-5 and layer_norm must carry no gamma or beta: Apple's compiler in this
-/// harness rejects every affine form on H14 exactly as it does on H13, so no
-/// oracle covers one (17 rejected `h14norm_*_affine` cases).
+/// task streams are decoded from Apple oracles. For layer_norm, `epsilon` may
+/// be any finite positive value whose fp16 representation is positive and
+/// finite (patched into PE word 0x908 when distinct from the decoded 1e-5
+/// bits 0x00a8), and layer_norm must carry no gamma or beta: Apple's compiler
+/// in this harness rejects every affine form on H14 exactly as it does on H13,
+/// so no oracle covers one (17 rejected `h14norm_*_affine` cases).
 static BOOL normParityPlan(ANEGraphOperation *operation,
                            ane::h14::NormOperation *operationOut,
-                           ane::h14::NormShape *shapeOut) {
+                           ane::h14::NormShape *shapeOut,
+                           std::uint16_t *epsilonBitsOut) {
     ANEGraphValue *x = operation.operands[@"x"].value;
     NSString *name = operation.operationName;
     ane::h14::NormOperation encoding{};
@@ -639,12 +642,14 @@ static BOOL normParityPlan(ANEGraphOperation *operation,
                           x.type.shape.count, inputShift, &shape.axisMask))
         return NO;
     float epsilon = 0.0f;
+    std::uint16_t epsilonBits = 0x00a8u;
     if (softmax) {
         if (operation.arguments.count != 2) return NO;
     } else if (layerNorm) {
         if (operation.arguments.count != 3 ||
             !fp32Attribute(operation.arguments[@"epsilon"], &epsilon) ||
-            epsilon != 1e-5f) return NO;
+            !std::isfinite(epsilon) || epsilon <= 0.0f) return NO;
+        epsilonBits = fp16Bits(epsilon);
     } else {
         if (operation.arguments.count != 3) return NO;
     }
@@ -652,9 +657,10 @@ static BOOL normParityPlan(ANEGraphOperation *operation,
         boolean(operation.arguments[@"keep_dims"], YES);
     if (!shape.keepDims && !boolean(operation.arguments[@"keep_dims"], NO))
         return NO;
-    if (!ane::h14::supportsNormParity(encoding, shape)) return NO;
+    if (!ane::h14::supportsNormParity(encoding, shape, epsilonBits)) return NO;
     *operationOut = encoding;
     *shapeOut = shape;
+    *epsilonBitsOut = epsilonBits;
     return YES;
 }
 
@@ -1523,6 +1529,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         ane::h14::MatvecShape matvecShape{};
         ane::h14::NormOperation normOperation{};
         ane::h14::NormShape normShape{};
+        std::uint16_t normEpsilonBits = 0x00a8u;
         NSData *matvecWeights = nil;
         NSData *convWeights = nil;
         NSData *convBias = nil;
@@ -1557,7 +1564,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
             return reject(diagnostics,
                 @"H14 conv needs a decoded geometry: an fp16 rank-4 input and result with a batch of one, a constant weight, unit dilations, zero explicit padding, supported padding, and a shape inside the oracle parity envelope",
                 operation, @"h14.conv-outside-envelope");
-        } else if (normParityPlan(operation, &normOperation, &normShape)) {
+        } else if (normParityPlan(operation, &normOperation, &normShape,
+                                  &normEpsilonBits)) {
             normalization = YES;
         } else if (normEncoding(name, &normOperation)) {
             return reject(diagnostics, [NSString stringWithFormat:
@@ -1585,7 +1593,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                     static_cast<const std::uint8_t *>(matvecWeights.bytes),
                     matvecWeights.length)
                 : (normalization
-                    ? ane::h14::encodeNormParity(normOperation, normShape)
+                    ? ane::h14::encodeNormParity(normOperation, normShape,
+                        normEpsilonBits)
                     : (plan.unary
                         ? ane::h14::encodeElementwise(target.generation,
                             plan.unaryOperation, plan.shape)
