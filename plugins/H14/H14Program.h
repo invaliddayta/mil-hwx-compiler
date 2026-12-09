@@ -113,7 +113,8 @@ struct Program {
 
 bool supportsElementwise(Generation generation, BinaryOperation operation,
                          ElementwiseShape shape, ElementwiseShape operand,
-                         bool scalarConstant = false);
+                         bool scalarConstant = false,
+                         std::uint16_t scalarBits = 0x3800);
 bool supportsElementwise(Generation generation, UnaryOperation operation,
                          ElementwiseShape shape);
 /// Encodes Apple's `generation` program for `operation` over a `shape` result
