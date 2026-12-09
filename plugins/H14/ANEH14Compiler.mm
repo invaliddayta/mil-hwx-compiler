@@ -862,16 +862,19 @@ static BOOL matvecGeometry(ANEGraphValue *x, ANEGraphValue *result,
 
 /// Matches the matmul and linear operations whose two-task streams are
 /// decoded word-for-word from Apple oracles of `target`, and resolves their
-/// weight to the [columns, reduction] row-major fp16 form the encoder packs.
+/// weight (and optional H14 linear bias) to the row-major fp16 form the
+/// encoder packs.
 static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
                        NSURL *modelRoot, ANEDiagnosticEngine *diagnostics,
                        ane::h14::MatvecShape *shape,
-                       NSData *__autoreleasing *weightsOut) {
+                       NSData *__autoreleasing *weightsOut,
+                       NSData *__autoreleasing *biasOut) {
     BOOL linear = [operation.operationName isEqualToString:@"linear"];
     ANEGraphValue *x = operation.operands[@"x"].value;
     ANEGraphValue *y = linear ? operation.operands[@"weight"].value
                               : operation.operands[@"y"].value;
-    if (linear && operation.operands[@"bias"])
+    ANEGraphValue *bias = linear ? operation.operands[@"bias"].value : nil;
+    if (bias && target.generation != ane::h14::Generation::H14)
         return reject(diagnostics, [NSString stringWithFormat:
             @"%@ emits one program per artifact, so a linear bias has no encoder",
             target.name], operation, code(target, @"linear-bias-unsupported"));
@@ -888,12 +891,13 @@ static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
             operation, code(target, @"unsupported-program"));
     NSUInteger rows = 0, reduction = 0, columns = 0;
     if (!x || !y || constantValue(x) || !constantValue(y) ||
-        (linear && operation.arguments.count != 2) ||
+        (linear && operation.arguments.count != (bias ? 3u : 2u)) ||
         !matvecGeometry(x, operation.results[0], &rows, &reduction, &columns) ||
         !tensor(y, transposeY ? @[@(columns), @(reduction)]
-                              : @[@(reduction), @(columns)]))
+                              : @[@(reduction), @(columns)]) ||
+        (bias && (!constantValue(bias) || !tensor(bias, @[@(columns)]))))
         return reject(diagnostics, [NSString stringWithFormat:
-            @"%@ matmul requires a runtime fp16 x, a constant rank-2 weight matching its transpose flag, and a matching output shape",
+            @"%@ matmul requires a runtime fp16 x, a constant rank-2 weight matching its transpose flag, optional rank-1 fp16 bias (H14 linear), and a matching output shape",
             target.name], operation,
             code(target, @"unsupported-program"));
     ane::h14::MatvecShape candidate{static_cast<std::uint32_t>(rows),
@@ -909,6 +913,12 @@ static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
     NSData *weights = [ANEBlobResolver loadConstantForOperation:y.producer
         expectedBytes:count * 2 modelRoot:modelRoot diagnostics:diagnostics];
     if (!weights) return NO;
+    NSData *biasData = nil;
+    if (bias) {
+        biasData = [ANEBlobResolver loadConstantForOperation:bias.producer
+            expectedBytes:columns * 2 modelRoot:modelRoot diagnostics:diagnostics];
+        if (!biasData) return NO;
+    }
     if (!transposeY) {
         // Apple rejects transpose_y=false, so the exact host transpose of the
         // [reduction, columns] weight feeds the same decoded encoder.
@@ -923,6 +933,41 @@ static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
     }
     *shape = candidate;
     *weightsOut = weights;
+    *biasOut = biasData;
+    return YES;
+}
+
+/// Matches a constant per-column bias `add` immediately following an unbiased
+/// H14 `matmul`/`linear`: `add(x = producer, y = bias)` (or commutative) where
+/// `bias` is a constant fp16 tensor broadcast across leading unit dimensions
+/// onto the last axis (`[N]`, `[1, N]`, `[1, 1, N]`, ...).
+static BOOL matvecBiasAddPlan(ANEGraphOperation *operation,
+                              ANEGraphValue *producerOutput,
+                              ANEGraphValue *__autoreleasing *biasOut) {
+    if (![operation.operationName isEqualToString:@"add"] ||
+        operation.arguments.count != 2)
+        return NO;
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ANEGraphValue *y = operation.operands[@"y"].value;
+    ANEGraphValue *result = operation.results[0];
+    if (!x || !y || !fp16Tensor(producerOutput) ||
+        !tensor(result, producerOutput.type.shape) ||
+        !producerOutput.type.shape.count)
+        return NO;
+    ANEGraphValue *bias = nil;
+    if (x == producerOutput && constantValue(y)) bias = y;
+    else if (y == producerOutput && constantValue(x)) bias = x;
+    else return NO;
+    NSArray<NSNumber *> *outShape = producerOutput.type.shape;
+    NSArray<NSNumber *> *biasShape = bias.type.shape;
+    if (!fp16Tensor(bias) || !biasShape.count || biasShape.count > outShape.count)
+        return NO;
+    NSUInteger columns = outShape.lastObject.unsignedIntegerValue;
+    if (!columns || biasShape.lastObject.unsignedIntegerValue != columns)
+        return NO;
+    for (NSUInteger idx = 0; idx + 1 < biasShape.count; ++idx)
+        if (biasShape[idx].unsignedIntegerValue != 1) return NO;
+    *biasOut = bias;
     return YES;
 }
 
@@ -1459,23 +1504,41 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     const BOOL expChain = h14 && expScaledChainPlan(function, sourceOperations,
                                                     &expChainChannels);
     if (expChain) chainSchedule = NO;
+    ANEGraphOperation *chainBiasAddOp = nil;
+    ANEGraphValue *chainBiasValue = nil;
+    ANEGraphOperation *chainEpilogueOp = nil;
     if (chainSchedule) {
         if (!chain || function.inputs.count > 2)
             return reject(diagnostics,
                 @"H14 composed scheduling needs at least two operations and at most two boundary inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
         ANEGraphOperation *first = sourceOperations[0];
-        if (sourceOperations.count != 2)
-            return reject(diagnostics,
-                @"h14.chain-unrepresentable-edge: composed scheduling supports exactly one producer followed by a decoded epilogue",
-                sourceOperations[0], @"h14.chain-unrepresentable-edge");
-        {
+        BOOL firstMatvec = [first.operationName isEqualToString:@"matmul"] ||
+                           [first.operationName isEqualToString:@"linear"];
+        if (sourceOperations.count == 2) {
             ane::h14::UnaryOperation epilogueUnary;
             uint16_t epilogueScale;
-            if (!chainEpilogue(lastOperation, &epilogueUnary, &epilogueScale))
+            if (chainEpilogue(lastOperation, &epilogueUnary, &epilogueScale)) {
+                chainEpilogueOp = lastOperation;
+            } else if (firstMatvec &&
+                       matvecBiasAddPlan(lastOperation, first.results[0],
+                                         &chainBiasValue)) {
+                chainBiasAddOp = lastOperation;
+            } else {
                 return reject(diagnostics,
-                    @"h14.chain-unrepresentable-edge: only a final relu, lookup-table unary, or scalar multiply has a decoded single-kernel fusion",
+                    @"h14.chain-unrepresentable-edge: only a final relu, lookup-table unary, scalar multiply, or constant matmul bias add has a decoded single-kernel fusion",
                     lastOperation, @"h14.chain-unrepresentable-edge");
+            }
+        } else if (sourceOperations.count == 3 && firstMatvec &&
+                   matvecBiasAddPlan(sourceOperations[1], first.results[0],
+                                     &chainBiasValue) &&
+                   [lastOperation.operationName isEqualToString:@"relu"]) {
+            chainBiasAddOp = sourceOperations[1];
+            chainEpilogueOp = lastOperation;
+        } else {
+            return reject(diagnostics,
+                @"h14.chain-unrepresentable-edge: composed scheduling supports one producer followed by a decoded epilogue, or matmul/linear followed by constant bias add (with optional relu)",
+                sourceOperations[0], @"h14.chain-unrepresentable-edge");
         }
         for (ANEGraphValue *input in function.inputs) {
             BOOL firstUse = NO;
@@ -1557,7 +1620,21 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
 
     for (ANEGraphOperation *operation in expChain ? @[] : sourceOperations) {
         NSString *name = operation.operationName;
-        if (chainSchedule && operation == lastOperation) {
+        if (chainSchedule && operation == chainBiasAddOp) {
+            [chainOpRecords addObject:@{
+                @"result": operation.results[0].name,
+                @"operation": @"add-bias",
+                @"encoder": @"apple-parity-matvec",
+                @"inputs": @[@{@"name": sourceOperations[0].results[0].name}],
+            }];
+            tensors[operation.results[0].name] = @{
+                @"shape": operation.results[0].type.shape,
+                @"logicalBytes": @(logicalBytes(operation.results[0])),
+                @"role": operation == lastOperation ? @"output" : @"intermediate",
+            };
+            continue;
+        }
+        if (chainSchedule && operation == chainEpilogueOp) {
             ane::h14::UnaryOperation epilogueUnary;
             uint16_t epilogueScale = 0;
             if (!chainEpilogue(operation, &epilogueUnary, &epilogueScale))
@@ -1605,6 +1682,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         ane::h14::NormShape normShape{};
         std::uint16_t normEpsilonBits = 0x00a8u;
         NSData *matvecWeights = nil;
+        NSData *matvecBias = nil;
         NSData *convWeights = nil;
         NSData *convBias = nil;
         H14ConvPlan convolution{};
@@ -1617,7 +1695,18 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 code(target, @"outside-parity-envelope"));
         if (matvec) {
             if (!matvecPlan(operation, target, modelRoot, diagnostics,
-                            &matvecShape, &matvecWeights)) return NO;
+                            &matvecShape, &matvecWeights, &matvecBias)) return NO;
+            if (chainSchedule && chainBiasAddOp) {
+                if (matvecBias)
+                    return reject(diagnostics,
+                        @"h14.chain-unrepresentable-edge: cannot fold a second constant bias add onto an already biased linear operation",
+                        chainBiasAddOp, @"h14.chain-unrepresentable-edge");
+                matvecBias = [ANEBlobResolver
+                    loadConstantForOperation:chainBiasValue.producer
+                    expectedBytes:matvecShape.columns * 2
+                    modelRoot:modelRoot diagnostics:diagnostics];
+                if (!matvecBias) return NO;
+            }
         } else if (convParityPlan(operation, &convolution)) {
             const std::uint32_t reduction = convolution.shape.input.channels /
                 convolution.shape.groups * convolution.shape.kernel *
@@ -1665,7 +1754,9 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 : matvec
                 ? ane::h14::encodeMatvecParity(target.generation, matvecShape,
                     static_cast<const std::uint8_t *>(matvecWeights.bytes),
-                    matvecWeights.length)
+                    matvecWeights.length,
+                    static_cast<const std::uint8_t *>(matvecBias.bytes),
+                    matvecBias.length)
                 : (normalization
                     ? ane::h14::encodeNormParity(normOperation, normShape,
                         normEpsilonBits)
@@ -1798,6 +1889,10 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                     return reject(diagnostics,
                         @"h14.chain-unrepresentable-edge: composed scheduling covers a linear producer-consumer path, and this operation does not consume the previous operation's result",
                         lastOperation, @"h14.chain-unrepresentable-edge");
+                if ([consumer[@"operation"] isEqualToString:@"add-bias"]) {
+                    [fusedConsumers addObject:consumer[@"result"]];
+                    continue;
+                }
                 const NSString *encoder = producer[@"encoder"];
                 NSString *consumerName = consumer[@"operation"];
                 if ([consumerName isEqualToString:@"relu"]) {

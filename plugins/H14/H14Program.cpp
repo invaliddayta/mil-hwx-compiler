@@ -632,7 +632,9 @@ bool supportsMatvecParity(Generation generation, MatvecShape shape) {
 
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
                                             const std::uint8_t *weights,
-                                            std::size_t weightBytes) {
+                                            std::size_t weightBytes,
+                                            const std::uint8_t *bias,
+                                            std::size_t biasBytes) {
     if (!weights)
         throw std::invalid_argument("H14 matvec weights must not be null");
     if (!shape.reduction || shape.columns < 16 || shape.columns % 16 ||
@@ -644,6 +646,53 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
         static_cast<std::size_t>(shape.reduction) * shape.columns * 2)
         throw std::invalid_argument(
             "H14 matvec requires columns * reduction fp16 weights");
+    if (!bias && biasBytes != 0)
+        throw std::invalid_argument(
+            "H14 matvec bias pointer is null with non-zero byte length");
+    if (bias) {
+        if (biasBytes != static_cast<std::size_t>(shape.columns) * 2)
+            throw std::invalid_argument(
+                "H14 matvec bias must hold one fp16 value per output column");
+        if (shape.columns < 256 || shape.columns % 256 != 0)
+            throw std::invalid_argument(
+                "H14 biased matvec requires columns to be a positive multiple "
+                "of 256");
+        // Biased matvec shares the dense convolution KDMA lane layout: each of
+        // the 16 KDMA lanes holds `columns / 256` back-to-back sub-planes of
+        // `(reduction + 1)` rows of 16 fp16 halfwords (one 32-byte bias row
+        // followed by `reduction` weight rows), with the whole lane padded up
+        // to 64 bytes. Verified byte-exact against chain_pair_mm_bias_d256_s64
+        // and live on H14 silicon across N = 256, 512, 1024, and 2048.
+        constexpr std::uint64_t kLanes = 16;
+        const std::uint64_t chunks = shape.columns / 256;
+        const std::uint64_t rows = static_cast<std::uint64_t>(shape.reduction) + 1;
+        const std::uint64_t planeSpan = rows * kLanes * 2;
+        const std::uint64_t laneBytes = ((chunks * planeSpan) + 63) & ~std::uint64_t{63};
+        std::vector<std::uint8_t> packed(static_cast<std::size_t>(laneBytes * kLanes), 0);
+        for (std::uint64_t chunk = 0; chunk != chunks; ++chunk) {
+            const std::uint64_t chunkOffset = chunk * planeSpan;
+            const std::uint32_t start = static_cast<std::uint32_t>(chunk * 256);
+            for (std::uint32_t group = 0; group != 16; ++group) {
+                for (std::uint32_t lane = 0; lane != 16; ++lane) {
+                    const std::uint32_t column = start + group * 16 + lane;
+                    std::size_t cursor = static_cast<std::size_t>(
+                        group * laneBytes + chunkOffset + lane * 2);
+                    packed[cursor] = bias[column * 2];
+                    packed[cursor + 1] = bias[column * 2 + 1];
+                    cursor += 32;
+                    std::size_t source =
+                        static_cast<std::size_t>(column) * shape.reduction * 2;
+                    for (std::uint32_t row = 0; row != shape.reduction; ++row) {
+                        packed[cursor] = weights[source];
+                        packed[cursor + 1] = weights[source + 1];
+                        cursor += 32;
+                        source += 2;
+                    }
+                }
+            }
+        }
+        return packed;
+    }
     // Apple interleaves `group` weight rows at halfword granularity, packs
     // each group of rows as one contiguous reduction-major plane, and orders
     // the planes by the low four bits of the group index. Identical to the
@@ -671,7 +720,11 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
 }
 
 Program encodeMatvecParity(Generation generation, MatvecShape shape,
-                           const std::uint8_t *weights, std::size_t weightBytes) {
+                           const std::uint8_t *weights, std::size_t weightBytes,
+                           const std::uint8_t *bias, std::size_t biasBytes) {
+    if (bias && generation != Generation::H14)
+        throw std::invalid_argument(std::string(generationName(generation)) +
+            " matmul bias folding is decoded only for H14");
     const auto *source = matvecTemplate(generation, shape);
     if (!source)
         throw std::invalid_argument(std::string(generationName(generation)) +
@@ -680,8 +733,67 @@ Program encodeMatvecParity(Generation generation, MatvecShape shape,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
-    auto packed = packMatvecWeights(shape, weights, weightBytes);
+    auto packed = packMatvecWeights(shape, weights, weightBytes, bias, biasBytes);
     if (generation == Generation::H14) {
+        if (bias) {
+            constexpr std::size_t kLanes = 16;
+            if (program.taskCount != 2)
+                throw std::invalid_argument(
+                    "H14 biased matvec requires the two-task parity form");
+            const auto span = h14TaskSpan(program.taskStream, 1);
+            const auto neControlWord = h14RegisterOffset(
+                program.taskStream, span.first, span.second, 0xd04);
+            const auto neControl = loadLE32(program.taskStream, neControlWord);
+            if (neControl != 0x00101c00u)
+                throw std::invalid_argument(
+                    "H14 biased matvec compute task is not the decoded "
+                    "unbiased form 0x00101c00");
+            const auto kdmaConfigWord = h14RegisterOffset(
+                program.taskStream, span.first, span.second, 0x1900);
+            if (loadLE32(program.taskStream, kdmaConfigWord) != 0x000202c0u)
+                throw std::invalid_argument(
+                    "H14 biased matvec KDMA config is not the decoded 16-lane "
+                    "form 0x000202c0");
+            if (packed.size() % kLanes != 0)
+                throw std::invalid_argument(
+                    "H14 biased matvec constant section is not 16-lane aligned");
+            const std::size_t oldLaneBytes =
+                (static_cast<std::size_t>(shape.reduction) * shape.columns * 2) /
+                kLanes;
+            const std::size_t newLaneBytes = packed.size() / kLanes;
+            if (newLaneBytes > std::numeric_limits<std::uint32_t>::max() / kLanes)
+                throw std::invalid_argument(
+                    "H14 biased matvec constant section exceeds 32-bit KDMA "
+                    "addressing");
+            std::array<std::size_t, kLanes - 1> offsetWords{};
+            std::array<std::size_t, kLanes> sizeWords{};
+            for (std::size_t lane = 1; lane != kLanes; ++lane) {
+                offsetWords[lane - 1] = h14RegisterOffset(
+                    program.taskStream, span.first, span.second,
+                    static_cast<std::uint32_t>(0x195cu + (lane - 1) * 4));
+                if (loadLE32(program.taskStream, offsetWords[lane - 1]) !=
+                    lane * oldLaneBytes)
+                    throw std::invalid_argument(
+                        "H14 biased matvec KDMA lane offset does not match the "
+                        "decoded template layout");
+            }
+            for (std::size_t lane = 0; lane != kLanes; ++lane) {
+                sizeWords[lane] = h14RegisterOffset(
+                    program.taskStream, span.first, span.second,
+                    static_cast<std::uint32_t>(0x1998u + lane * 4));
+                if (loadLE32(program.taskStream, sizeWords[lane]) != oldLaneBytes)
+                    throw std::invalid_argument(
+                        "H14 biased matvec KDMA lane size does not match the "
+                        "decoded template layout");
+            }
+            storeLE32(program.taskStream, neControlWord, neControl | 0x10u);
+            for (std::size_t lane = 1; lane != kLanes; ++lane)
+                storeLE32(program.taskStream, offsetWords[lane - 1],
+                          static_cast<std::uint32_t>(lane * newLaneBytes));
+            for (std::size_t lane = 0; lane != kLanes; ++lane)
+                storeLE32(program.taskStream, sizeWords[lane],
+                          static_cast<std::uint32_t>(newLaneBytes));
+        }
         program.constants = std::move(packed);
     } else {
         program.constants.assign(source->zeroConstantBytes, 0);
@@ -1356,10 +1468,10 @@ void fuseMatmulPostOperation(Program &program, PostOperation operation) {
     const auto word = h14RegisterOffset(program.taskStream, span.first,
                                         span.second, 0xd04);
     const auto value = loadLE32(program.taskStream, word);
-    if (value != 0x00101c00)
+    if (value != 0x00101c00 && value != 0x00101c10)
         throw std::invalid_argument(
-            "h14.chain-unrepresentable-edge: matmul compute task is not the "
-            "decoded no-post-operation form 0x00101c00");
+            "h14.chain-unrepresentable-edge: matmul compute task is not a "
+            "decoded no-post-operation form (0x00101c00 or 0x00101c10)");
     storeLE32(program.taskStream, word, value | 0x00010000u);
 }
 
