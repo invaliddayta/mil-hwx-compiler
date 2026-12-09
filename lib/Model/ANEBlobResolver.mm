@@ -87,11 +87,11 @@ static NSData *loadBlob(ANEGraphArgument *blob, NSUInteger expectedBytes,
         return nil;
     }
     // payloadOffset is absolute; 0 is a legitimate absolute file-start read
-    // (Apple's own packagers emit it, and the parity fixtures are calibrated
-    // to it). Legacy packagers wrote it header-relative (e.g. 24 = right
-    // after the subheader); an absolute read of such a nonzero value silently
-    // returns a window shifted by the whole chunk header. Reject it loudly
-    // instead of miscompiling the constant.
+    // (Apple's loader reads it that way, and the parity fixtures are
+    // calibrated to it). Legacy packagers wrote it header-relative (e.g. 24 =
+    // right after the subheader); an absolute read of such a nonzero value
+    // silently returns a window shifted by the whole chunk header. Reject it
+    // loudly instead of miscompiling the constant.
     if (payloadOffset != 0 && payloadOffset < chunkOffset + 24) {
         emitError(diagnostics, @"ane.model.legacy-relative-blob-offset",
                   [NSString stringWithFormat:

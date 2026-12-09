@@ -57,7 +57,9 @@ def main(hwxc: str) -> int:
                            capture_output=True, text=True, check=False)
         n = len([f for f in os.listdir(os.path.join(d, "out")) if f.endswith(".anec")])
         log = (r.stdout + r.stderr).strip()
-        good = n == expect_programs and (expect_error in log if expect_error else True)
+        good = (r.returncode == 0) == (expect_programs > 0) and \
+            n == expect_programs and \
+            (expect_error in log if expect_error else True)
         ok &= good
         last = log.splitlines()[-1][:100] if log else "(clean)"
         print(f"{name:<8} programs={n} expect={expect_programs} "
@@ -72,7 +74,7 @@ def main(hwxc: str) -> int:
     case("rel24", bytes(h_rel), 0, "ane.model.legacy-relative-blob-offset")
 
     # payloadOffset=0 is an absolute file-start read: the constant's leading
-    # elements are the blob header, matching what Apple's artifacts carry.
+    # elements are the blob header, the way Apple's loader resolves it.
     h_zero = bytearray(128)
     struct.pack_into("<IIQQ", h_zero, 64, 0xDEADBEEF, 1, len(blob), 0)
     case("abs0", bytes(h_zero), 1, None)
