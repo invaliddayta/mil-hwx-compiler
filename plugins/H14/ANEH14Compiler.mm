@@ -908,7 +908,7 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
                            NSData *input, NSURL *modelRoot, NSURL *directory,
                            ANEDiagnosticEngine *diagnostics, NSError **error) {
     using namespace ane::h18g;
-    constexpr NSUInteger maxPrograms = 64;
+    constexpr NSUInteger maxPrograms = 1024;
     ANEGraphValue *x = op.operands[@"x"].value, *y = op.operands[@"y"].value;
     // add commutes: normalize `a` to a runtime operand and `b` to the other.
     ANEGraphValue *a = x, *b = y;
@@ -939,7 +939,7 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
     for (NSUInteger i = 0; i + 1 < aShape.count; ++i)
         rows *= aShape[i].unsignedIntegerValue;
     if (rows * tiles > maxPrograms)
-        return reject(diagnostics, @"H18G emits at most 64 programs per package",
+        return reject(diagnostics, @"H18G emits at most 1024 slot-addressed programs per package",
                       op, @"h18g.unsupported-program");
     const NSUInteger tensorBytes = rows * columns * 2;
     const NSUInteger bBytes = columnB ? columns * 2 : tensorBytes;
@@ -973,6 +973,9 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
                       reinterpret_cast<const uint8_t *>(inBits + elem),
                       reinterpret_cast<const uint8_t *>(bBase + bElem));
             [payloads addObject:pack];
+            // Add packs carry no kern; a slot is just the io run + text span.
+            const NSUInteger slot = programs.count % slotCount;
+            const NSUInteger base = slotBase((std::uint32_t)slot, slotKernOff);
             NSMutableDictionary *program = [@{
                 @"file": [NSString stringWithFormat:@"program-%lu.anep",
                           (unsigned long)(programs.count)],
@@ -981,7 +984,8 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
                 @"inputByteOffset": @(elem * 2),
                 @"outputColumns": @[@(tile * width), @((tile + 1) * width)],
                 @"bytes": @(addPackBytes), @"taskDescriptors": @(1),
-                @"runProg": @{@"bufs": @(bufs), @"text": @(addText),
+                @"slot": @(slot),
+                @"runProg": @{@"bufs": @(base), @"text": @(base + 3 * surfaceBytes),
                               @"text_const": @(textConst)},
             } mutableCopy];
             if (runtimeB) program[@"inputBByteOffset"] = @(tensorBytes + bElem * 2);
@@ -992,6 +996,9 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
         @"schema": @"mil-hwxc.h18g-anep-package.v1", @"target": @"H18G",
         @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": programs,
         @"rows": @(rows), @"columnTiles": @(tiles), @"columns": @(columns),
+        @"iovaLayout": @{@"slotCount": @(slotCount), @"slotStride": @(slotKernOff),
+                         @"bufsSpan": @(3 * surfaceBytes), @"textSpan": @(surfaceBytes),
+                         @"kernOff": @0, @"kernSpan": @0},
     };
     return writePackage(directory, @"H18G", manifest, payloads, programs, error);
 }
@@ -1064,7 +1071,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                         NSURL *directory, ANEDiagnosticEngine *diagnostics,
                         NSError **error) {
     using namespace ane::h18g;
-    constexpr NSUInteger maxPrograms = 64;
+    constexpr NSUInteger maxPrograms = 1024;
     const BOOL isAdd = [op.operationName isEqualToString:@"add"];
     if (isAdd) return compileH18GAdd(function, op, operations, input, modelRoot,
                                    directory, diagnostics, error);
@@ -1102,6 +1109,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         return reject(diagnostics, @"H18G requires an fp16 x whose last dimension is a supported reduction",
                       op, @"h18g.unsupported-program");
     const NSUInteger kdim = xShape.lastObject.unsignedIntegerValue;
+    const NSUInteger columns = yShape.lastObject.unsignedIntegerValue;
     NSUInteger ndim;
     if (kdim == width) {
         ndim = width;
@@ -1109,10 +1117,26 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         const char *experimental = std::getenv("MIL_HWXC_H18G_EXPERIMENTAL_MATVEC");
         if (!experimental || std::strcmp(experimental, "1") != 0)
             return reject(diagnostics,
-                @"H18G matvec with reduction 1024 emits the unproven K=1024/N=64 pack "
+                @"H18G matvec with reduction 1024 emits an oracle-interpolated pack "
                 @"(set MIL_HWXC_H18G_EXPERIMENTAL_MATVEC=1 to emit it for device bring-up)",
                 op, @"h18g.unsupported-program");
+        // Pick the widest N that tiles the output columns (fewest programs);
+        // the oracle grid covers 64/256/512/1024 at K=1024 and the encoder's
+        // mask rules interpolate between them. MIL_HWXC_H18G_MATVEC_N pins a
+        // width for bench sweeps.
         ndim = 64;
+        const char *forced = std::getenv("MIL_HWXC_H18G_MATVEC_N");
+        if (forced) {
+            ndim = (NSUInteger)strtoul(forced, nullptr, 10);
+            if (ndim % tileColumns || ndim > 1024 || columns % ndim)
+                return reject(diagnostics, [NSString stringWithFormat:
+                    @"MIL_HWXC_H18G_MATVEC_N=%s must be a multiple of 16 <= 1024 that tiles the %lu output columns",
+                    forced, (unsigned long)columns], op, @"h18g.unsupported-program");
+        } else {
+            static const NSUInteger candidates[] = {1024, 512, 256};
+            for (NSUInteger candidate : candidates)
+                if (columns % candidate == 0) { ndim = candidate; break; }
+        }
     } else {
         return reject(diagnostics, @"H18G requires an fp16 x whose last dimension is 256 or 1024",
                       op, @"h18g.unsupported-program");
@@ -1123,13 +1147,12 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
             return reject(diagnostics, @"H18G requires the result to keep x's leading dimensions",
                           op, @"h18g.unsupported-program");
         if (rows > maxPrograms / xShape[i].unsignedIntegerValue)
-            return reject(diagnostics, @"H18G emits at most 64 programs per package",
+            return reject(diagnostics, @"H18G emits at most 1024 slot-addressed programs per package",
                           op, @"h18g.unsupported-program");
         rows *= xShape[i].unsignedIntegerValue;
         if (!rows) return reject(diagnostics, @"H18G requires nonzero x dimensions",
                                  op, @"h18g.unsupported-program");
     }
-    const NSUInteger columns = yShape.lastObject.unsignedIntegerValue;
     if (!columns || columns % ndim)
         return reject(diagnostics, [NSString stringWithFormat:
             @"H18G requires the result's last dimension to tile by %lu",
@@ -1137,8 +1160,13 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                       op, @"h18g.unsupported-program");
     const NSUInteger tiles = columns / ndim;
     if (rows * tiles * (bias ? 2 : 1) > maxPrograms)
-        return reject(diagnostics, @"H18G emits at most 64 programs per package",
+        return reject(diagnostics, @"H18G emits at most 1024 slot-addressed programs per package",
                       op, @"h18g.unsupported-program");
+    // Multi-slot residency: program p binds slot (p % slotCount) at
+    // bufs + slot * slotStride — relocatable per-slot IOVAs so packs
+    // co-reside on both engines instead of overlapping one fixed layout.
+    const NSUInteger kernSpan = slotKernSpan(matvecWeightBytes(kdim, ndim));
+    const NSUInteger slotStride = slotKernOff + kernSpan;
     // matmul keeps 4 arguments (x, y, transpose_x, transpose_y); a bias-free
     // linear keeps 2 (x, weight). transpose_y=YES means the constant is
     // [columns, reduction] (the linear layout), NO means [reduction, columns].
@@ -1192,6 +1220,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                          static_cast<const uint8_t *>(input.bytes) + row * kdim * 2,
                          reinterpret_cast<const uint8_t *>(slab.data()), kdim, ndim);
             [payloads addObject:pack];
+            const NSUInteger slot = programs.count % slotCount;
+            const NSUInteger base = slotBase((std::uint32_t)slot, (std::uint32_t)slotStride);
             [programs addObject:@{
                 @"file": [NSString stringWithFormat:@"program-%lu.anep",
                           (unsigned long)(programs.count)],
@@ -1200,6 +1230,10 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 @"inputByteOffset": @(row * kdim * 2),
                 @"outputColumns": @[@(tile * ndim), @((tile + 1) * ndim)],
                 @"bytes": @(slabBytes), @"taskDescriptors": @(taskCount),
+                @"slot": @(slot),
+                @"runProg": @{@"bufs": @(base), @"text": @(base + slotBufsSpan),
+                              @"text_const": @(textConst), @"kern": @(base + slotKernOff),
+                              @"kern_slot": @(kernSlot)},
             }];
             if (biasBits) {
                 // The bias-add pack for this tile. Its first input is the
@@ -1220,6 +1254,9 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                           reinterpret_cast<const uint8_t *>(tileOut.data()),
                           reinterpret_cast<const uint8_t *>(biasBits + tile * ndim));
                 [payloads addObject:addPack];
+                const NSUInteger addSlot = programs.count % slotCount;
+                const NSUInteger addBase = slotBase((std::uint32_t)addSlot,
+                                                    (std::uint32_t)slotStride);
                 [programs addObject:@{
                     @"file": [NSString stringWithFormat:@"program-%lu.anep",
                               (unsigned long)(programs.count)],
@@ -1228,7 +1265,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                     @"addsBiasToProgram": @(programs.count - 1),
                     @"outputColumns": @[@(tile * ndim), @((tile + 1) * ndim)],
                     @"bytes": @(addPackBytes), @"taskDescriptors": @(1),
-                    @"runProg": @{@"bufs": @(bufs), @"text": @(addText),
+                    @"slot": @(addSlot),
+                    @"runProg": @{@"bufs": @(addBase), @"text": @(addBase + 3 * surfaceBytes),
                                   @"text_const": @(textConst)},
                 }];
             }
@@ -1238,8 +1276,14 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         @"schema": @"mil-hwxc.h18g-anep-package.v1", @"target": @"H18G",
         @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": programs,
         @"rows": @(rows), @"columnTiles": @(tiles), @"columns": @(columns),
+        @"packGeometry": @{@"reduction": @(kdim), @"width": @(ndim)},
+        // Top-level runProg keeps the slot-0 canonical layout; per-program
+        // records carry slot-addressed addresses for multi-slot residency.
         @"runProg": @{@"bufs": @(bufs), @"text": @(text), @"text_const": @(textConst),
                       @"kern": @(kern), @"kern_slot": @(kernSlot)},
+        @"iovaLayout": @{@"slotCount": @(slotCount), @"slotStride": @(slotStride),
+                         @"bufsSpan": @(slotBufsSpan), @"textSpan": @(slotBufsSpan),
+                         @"kernOff": @(slotKernOff), @"kernSpan": @(kernSpan)},
     };
     return writePackage(directory, @"H18G", manifest, payloads, programs, error);
 }

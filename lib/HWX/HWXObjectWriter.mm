@@ -404,6 +404,7 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
         _scratchByteLength = scratchByteLength;
         _scratchAllocationByteLength = scratchByteLength;
         _descriptorLayout = descriptorLayout;
+        _virtualMachineBase = 0x30000000;
     }
     return self;
 }
@@ -421,6 +422,7 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
         _scratchByteLength = scratchByteLength;
         _scratchAllocationByteLength = scratchAllocationByteLength;
         _descriptorLayout = descriptorLayout;
+        _virtualMachineBase = 0x30000000;
     }
     return self;
 }
@@ -587,7 +589,7 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
             userInfo:@{NSLocalizedDescriptionKey:rejection}];
         return nil;
     }
-    uint64_t scratchVM=0x30000000;
+    uint64_t scratchVM=programInfo.virtualMachineBase;
     uint64_t nextBindingVM = 0;
     if (!addWithoutOverflow(scratchVM,
             (uint64_t)programInfo.scratchAllocationByteLength,

@@ -144,7 +144,10 @@ def main():
             elem = row * 512 + tile * W
             assert program["inputByteOffset"] == elem * 2
             assert program["inputBByteOffset"] == 2048 + elem * 2
-            assert program["runProg"]["text"] == 0x30000000 + 3 * SURFACE
+            assert program["slot"] == i % 16
+            slot_base = 0x30000000 + program["slot"] * 0x60000
+            assert program["runProg"]["bufs"] == slot_base
+            assert program["runProg"]["text"] == slot_base + 3 * SURFACE
             pack = (root / "out-add" / program["file"]).read_bytes()
             a_off, b_off, _ = add_io_offsets(pack)
             assert add_surface(pack, a_off) == list(xh[elem:elem + W]), i

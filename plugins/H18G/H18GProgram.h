@@ -41,6 +41,26 @@ inline constexpr std::uint32_t addText = bufs + 3 * surfaceBytes;
 // Elementwise surfaces keep one fp16 on every 64-byte row pitch.
 inline constexpr std::size_t rowPitch = 64;
 
+// Multi-slot residency layout: program s of a package binds its surfaces at
+// slotBase = bufs + s * slotStride so up to slotCount programs co-reside per
+// engine (the ane_h18 resident table is 16 slots). Inside a slot the layout
+// repeats the proven single-pack arrangement: the io run packs from bufs_s,
+// the task stream region follows at +2 surfaces (0x8000), and __KERN_0 sits
+// at +0x60000 (the measured-safe offset, see the kern note above). Slot 0 is
+// therefore byte-for-byte the canonical addresses.
+inline constexpr std::uint32_t slotCount = 16;
+inline constexpr std::uint32_t slotBufsSpan = 2 * surfaceBytes;
+inline constexpr std::uint32_t slotKernOff = 0x60000;
+// kernSpan is geometry-dependent (K*N*2); slotStride = slotKernOff + kernSpan
+// is computed per package in compileH18G.
+inline std::uint32_t slotBase(std::uint32_t slot, std::uint32_t slotStride) {
+    return bufs + slot * slotStride;
+}
+inline std::uint32_t slotKernSpan(std::size_t weightBytes) {
+    std::size_t span = (weightBytes + surfaceBytes - 1) / surfaceBytes * surfaceBytes;
+    return static_cast<std::uint32_t>(span);
+}
+
 namespace detail {
 
 // H18G moves the two PE writes to 0x4908 and 0x4914, in both tasks.

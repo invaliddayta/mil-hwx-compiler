@@ -66,6 +66,11 @@ typedef NS_ENUM(NSUInteger, HWXProgramDescriptorLayout) {
 /// operands) Apple writes to its own __KERN_0 segment right after __TEXT,
 /// with that address as the resource slot after the surfaces. Nil for none.
 @property(nonatomic, copy, nullable) NSData *kernelTable;
+/// IOVA the object's VM layout is rooted at: scratch, then the 16 KiB-aligned
+/// binding run, __TEXT, __const and __KERN_0 all derive from it. Defaults to
+/// 0x30000000, the canonical single-program base. Set a per-pack base to emit
+/// packs that can co-reside without overlapping fixed IOVAs.
+@property(nonatomic) uint64_t virtualMachineBase;
 - (instancetype)initWithTaskCount:(NSUInteger)taskCount
                        recordCount:(NSUInteger)recordCount
                         formatCode:(uint32_t)formatCode
