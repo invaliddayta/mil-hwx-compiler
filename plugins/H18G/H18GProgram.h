@@ -45,12 +45,24 @@ inline constexpr std::size_t rowPitch = 64;
 // slotBase = bufs + s * slotStride so up to slotCount programs co-reside per
 // engine (the ane_h18 resident table is 16 slots). Inside a slot the layout
 // repeats the proven single-pack arrangement: the io run packs from bufs_s,
-// the task stream region follows at +2 surfaces (0x8000), and __KERN_0 sits
-// at +0x60000 (the measured-safe offset, see the kern note above). Slot 0 is
-// therefore byte-for-byte the canonical addresses.
+// the task stream region follows above it, and __KERN_0 sits at the
+// measured-safe offset (see the kern note above). Slot 0 is therefore
+// byte-for-byte the canonical addresses.
 inline constexpr std::uint32_t slotCount = 16;
-inline constexpr std::uint32_t slotBufsSpan = 2 * surfaceBytes;
-inline constexpr std::uint32_t slotKernOff = 0x60000;
+// The bufs window packs the output surface first, then the input surface —
+// each declared at the 64-byte element pitch (N*64 / K*64 bytes), not the
+// old flat 16 KiB. text follows the whole io run and kern keeps the proven
+// 0x58000 gap after text, so slot 0 reproduces the canonical
+// bufs+0x8000/+0x60000 addresses exactly at K=N=256.
+inline std::uint32_t slotBufsSpan(std::size_t kdim, std::size_t ndim) {
+    return static_cast<std::uint32_t>((kdim + ndim) * rowPitch);
+}
+inline std::uint32_t slotTextOff(std::size_t kdim, std::size_t ndim) {
+    return (slotBufsSpan(kdim, ndim) + 0x3fff) & ~std::uint32_t{0x3fff};
+}
+inline std::uint32_t slotKernOff(std::size_t kdim, std::size_t ndim) {
+    return slotTextOff(kdim, ndim) + 0x58000;
+}
 // kernSpan is geometry-dependent (K*N*2); slotStride = slotKernOff + kernSpan
 // is computed per package in compileH18G.
 inline std::uint32_t slotBase(std::uint32_t slot, std::uint32_t slotStride) {
@@ -249,7 +261,7 @@ inline std::size_t matvecPackBytes(std::size_t kdim, std::size_t ndim) {
     offset += (0x410 + 15) & ~std::size_t{15};
     offset += (0x38 + 15) & ~std::size_t{15};
     offset += (0x28 + 15) & ~std::size_t{15};
-    return offset + surfaceBytes;
+    return offset + kdim * rowPitch;
 }
 
 // weights: row-major [K,N] fp16 slab (the driver transposes the ty1 [N,K]
@@ -259,14 +271,19 @@ inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
                          std::size_t ndim) {
     using namespace detail;
     const std::size_t wBytes = matvecWeightBytes(kdim, ndim);
-    const std::size_t inBytes = kdim * 2;
+    // The io walk strides each element on the 64-byte row pitch, so the
+    // declared surface span is element count * rowPitch — the 16 KiB
+    // surfaceBytes constant only covers 256-element vectors and the engine
+    // walks past the mapping on wider reductions (the M6 K=1024 timeout).
+    const std::size_t inSurf = kdim * rowPitch;
+    const std::size_t outSurf = ndim * rowPitch;
     const std::size_t sec1 = 0x208 + ioCount * 0x30;
     const std::size_t streamB = matvecStreamBytes(kdim, ndim);
     const std::size_t secB[6] = {sec1, surfaceBytes + wBytes, streamB, 0x410, 0x38, 0x28};
     std::size_t offs[7] = {(1 + sectionIds.size() + ioCount) * recordBytes};
     for (std::size_t i = 0; i < 6; ++i)
         offs[i + 1] = offs[i] + ((secB[i] + 15) & ~std::size_t{15});
-    const std::size_t total = offs[6] + surfaceBytes;
+    const std::size_t total = offs[6] + inSurf;
 
     writeWords(out, {0x50454e41, 1, sectionIds.size(), ioCount,
                      static_cast<std::uint32_t>(total)});
@@ -276,16 +293,21 @@ inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
         put32(record + 8, secB[i]);
         put32(record + 16, offs[i]);
     }
-    writeWords(record, {outputBuffer, 1, surfaceBytes});
-    writeWords(record + recordBytes, {inputBuffer, 0, surfaceBytes, 0,
-                                      static_cast<std::uint32_t>(offs[6]), 0, surfaceBytes});
-    std::memcpy(out + offs[6], input, inBytes);
+    writeWords(record, {outputBuffer, 1, static_cast<std::uint32_t>(outSurf)});
+    writeWords(record + recordBytes, {inputBuffer, 0,
+                                      static_cast<std::uint32_t>(inSurf), 0,
+                                      static_cast<std::uint32_t>(offs[6]), 0,
+                                      static_cast<std::uint32_t>(inSurf)});
+    for (std::size_t i = 0; i < kdim; ++i)
+        std::memcpy(out + offs[6] + i * rowPitch, input + i * 2, 2);
 
     auto *generic = out + offs[0];
     writeWords(generic, {1, 0x10});
     put32(generic + 0x204, ioCount);
-    writeWords(generic + 0x208, {1, inputBuffer, 0, 0, 1, 0, 0, 0, surfaceBytes, 0, 0xffff});
-    writeWords(generic + 0x238, {1, outputBuffer, 1, 0, 2, 0, 0, 0, surfaceBytes, 0, 0xffff});
+    writeWords(generic + 0x208, {1, inputBuffer, 0, 0, 1, 0, 0, 0,
+                                 static_cast<std::uint32_t>(inSurf), 0, 0xffff});
+    writeWords(generic + 0x238, {1, outputBuffer, 1, 0, 2, 0, 0, 0,
+                                 static_cast<std::uint32_t>(outSurf), 0, 0xffff});
 
     auto *coefficients = out + offs[1] + surfaceBytes;
     for (std::size_t n = 0; n < ndim; n += tileColumns) {

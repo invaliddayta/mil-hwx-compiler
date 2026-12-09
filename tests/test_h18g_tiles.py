@@ -92,8 +92,9 @@ def until_weights(pack, kdim=W, ndim=W):
 
 
 def input_surface(pack):
+    # The input surface keeps one fp16 on every 64-byte row pitch.
     offset = struct.unpack_from("<I", pack, 0x20 + 7 * 0x20 + 16)[0]
-    return struct.unpack_from("<256e", pack, offset)
+    return struct.unpack_from("<8192e", pack, offset)[::32]
 
 
 def main():
@@ -123,7 +124,7 @@ def main():
             assert program["bytes"] == len(pack)
             got_row = input_surface(pack)
             want_row = struct.unpack("<256e", (root / "x.fp16").read_bytes()[row * 512:(row + 1) * 512])
-            assert got_row == want_row, (i, got_row[:4], want_row[:4])
+            assert tuple(got_row) == want_row, (i, got_row[:4], want_row[:4])
             slab = until_weights(pack)
             want = [source[k * 2 * W + tile * W + n]
                     for k in range(W) for n in range(W)]

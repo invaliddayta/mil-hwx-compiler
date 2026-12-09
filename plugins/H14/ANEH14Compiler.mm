@@ -975,7 +975,7 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
             [payloads addObject:pack];
             // Add packs carry no kern; a slot is just the io run + text span.
             const NSUInteger slot = programs.count % slotCount;
-            const NSUInteger base = slotBase((std::uint32_t)slot, slotKernOff);
+            const NSUInteger base = slotBase((std::uint32_t)slot, 0x60000);
             NSMutableDictionary *program = [@{
                 @"file": [NSString stringWithFormat:@"program-%lu.anep",
                           (unsigned long)(programs.count)],
@@ -996,7 +996,7 @@ static BOOL compileH18GAdd(ANEGraphFunction *function, ANEGraphOperation *op,
         @"schema": @"mil-hwxc.h18g-anep-package.v1", @"target": @"H18G",
         @"soc": @"T8152", @"artifactFormat": @"anep", @"programs": programs,
         @"rows": @(rows), @"columnTiles": @(tiles), @"columns": @(columns),
-        @"iovaLayout": @{@"slotCount": @(slotCount), @"slotStride": @(slotKernOff),
+        @"iovaLayout": @{@"slotCount": @(slotCount), @"slotStride": @0x60000,
                          @"bufsSpan": @(3 * surfaceBytes), @"textSpan": @(surfaceBytes),
                          @"kernOff": @0, @"kernSpan": @0},
     };
@@ -1165,8 +1165,11 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     // Multi-slot residency: program p binds slot (p % slotCount) at
     // bufs + slot * slotStride — relocatable per-slot IOVAs so packs
     // co-reside on both engines instead of overlapping one fixed layout.
+    const NSUInteger bufsSpan = slotBufsSpan(kdim, ndim);
+    const NSUInteger textOff = slotTextOff(kdim, ndim);
+    const NSUInteger kernOff = slotKernOff(kdim, ndim);
     const NSUInteger kernSpan = slotKernSpan(matvecWeightBytes(kdim, ndim));
-    const NSUInteger slotStride = slotKernOff + kernSpan;
+    const NSUInteger slotStride = kernOff + kernSpan;
     // matmul keeps 4 arguments (x, y, transpose_x, transpose_y); a bias-free
     // linear keeps 2 (x, weight). transpose_y=YES means the constant is
     // [columns, reduction] (the linear layout), NO means [reduction, columns].
@@ -1231,8 +1234,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 @"outputColumns": @[@(tile * ndim), @((tile + 1) * ndim)],
                 @"bytes": @(slabBytes), @"taskDescriptors": @(taskCount),
                 @"slot": @(slot),
-                @"runProg": @{@"bufs": @(base), @"text": @(base + slotBufsSpan),
-                              @"text_const": @(textConst), @"kern": @(base + slotKernOff),
+                @"runProg": @{@"bufs": @(base), @"text": @(base + textOff),
+                              @"text_const": @(textConst), @"kern": @(base + kernOff),
                               @"kern_slot": @(kernSlot)},
             }];
             if (biasBits) {
@@ -1279,11 +1282,12 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         @"packGeometry": @{@"reduction": @(kdim), @"width": @(ndim)},
         // Top-level runProg keeps the slot-0 canonical layout; per-program
         // records carry slot-addressed addresses for multi-slot residency.
-        @"runProg": @{@"bufs": @(bufs), @"text": @(text), @"text_const": @(textConst),
-                      @"kern": @(kern), @"kern_slot": @(kernSlot)},
+        @"runProg": @{@"bufs": @(bufs), @"text": @(bufs + textOff),
+                      @"text_const": @(textConst), @"kern": @(bufs + kernOff),
+                      @"kern_slot": @(kernSlot)},
         @"iovaLayout": @{@"slotCount": @(slotCount), @"slotStride": @(slotStride),
-                         @"bufsSpan": @(slotBufsSpan), @"textSpan": @(slotBufsSpan),
-                         @"kernOff": @(slotKernOff), @"kernSpan": @(kernSpan)},
+                         @"bufsSpan": @(bufsSpan), @"textSpan": @(2 * surfaceBytes),
+                         @"kernOff": @(kernOff), @"kernSpan": @(kernSpan)},
     };
     return writePackage(directory, @"H18G", manifest, payloads, programs, error);
 }
