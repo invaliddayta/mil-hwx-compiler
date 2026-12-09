@@ -434,7 +434,15 @@ def check_chain_package(root):
             assert invalid_result.returncode != 0
             assert "h14.chain-unrepresentable-edge" in (
                 invalid_result.stdout + invalid_result.stderr)
-            model.write_text(fused_oracle["mil"].replace(" = add(", " = mul("))
+            # An elementwise producer without a decoded PE binary clamp word
+            # (abs carries 0x900 == 0x40; LUT unary ops carry no 0x900) stays
+            # refused.
+            model.write_text(
+                'program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
+                '  func main<ios18>(tensor<fp16, [1, 512, 1, 1]> x) {\n'
+                '    tensor<fp16, [1, 512, 1, 1]> a = exp(x = x)[name = string("a")];\n'
+                '    tensor<fp16, [1, 512, 1, 1]> y = relu(x = a)[name = string("y")];\n'
+                '  } -> (y);\n}\n')
             rejected = subprocess.run(
                 [str(COMPILER), "--mil", str(model), "--model-root", str(case_root),
                  "--target", "H14", "--schedule", "chain",

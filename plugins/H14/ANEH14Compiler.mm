@@ -1500,9 +1500,10 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         NSString *name = operation.operationName;
         if (chainSchedule && operation == lastOperation) {
             ANEGraphValue *value = operation.operands[@"x"].value;
-            if (operation.arguments.count != 1 || !value)
+            if (operation.arguments.count != 1 || !value ||
+                !tensor(operation.results[0], value.type.shape))
                 return reject(diagnostics,
-                    @"h14.chain-unrepresentable-edge: final relu must have exactly one x argument",
+                    @"h14.chain-unrepresentable-edge: final relu must take one x argument and preserve its fp16 tensor shape",
                     operation, @"h14.chain-unrepresentable-edge");
             [chainOpRecords addObject:@{
                 @"result": operation.results[0].name,
@@ -1721,6 +1722,9 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 const NSString *encoder = producer[@"encoder"];
                 if ([encoder isEqualToString:@"apple-parity-matvec"])
                     ane::h14::fuseMatmulPostOperation(chainPrograms[0],
+                        ane::h14::PostOperation::Relu);
+                else if ([encoder isEqualToString:@"apple-parity-conv"])
+                    ane::h14::fuseConvPostOperation(chainPrograms[0],
                         ane::h14::PostOperation::Relu);
                 else if ([encoder isEqualToString:@"h14-oracle-parity"])
                     ane::h14::fuseElementwisePostOperation(chainPrograms[0],

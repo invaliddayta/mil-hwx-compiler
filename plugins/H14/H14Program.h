@@ -171,11 +171,19 @@ Program encodeConvParity(ConvShape shape, const std::uint8_t *weights,
 /// emitting the consumer as a separate program.
 enum class PostOperation : std::uint8_t { Relu };
 
-/// Fuses a relu into a one-task Apple elementwise program. Verified
-/// byte-exact against the `chain_add_relu_c512` oracle pair: the PE word
-/// `0x900` carries the clamp bit `0x20` and no other word moves. Throws
-/// unless the PE word is the decoded no-post-op form `0x00080000`.
+/// Fuses a relu into a one-task Apple PE binary elementwise program. Verified
+/// byte-exact against the `chain_add_relu_c512` oracle pair and live-verified
+/// on H14 silicon across add, mul, max, min, and sub: the PE word `0x900`
+/// carries the clamp bit `0x20` and no other word moves. Throws unless the PE
+/// word is one of the decoded no-post-op binary forms (`0x00080000`,
+/// `0x00080004`, `0x00080008`, `0x0008000c`, `0x000c0000`).
 void fuseElementwisePostOperation(Program &program, PostOperation operation);
+
+/// Fuses a decoded post-operation into the one-task Apple convolution form.
+/// Verified against H14 NE word `0xd04` (same clamp bit `0x00010000` as
+/// matmul) across unbiased (`0x00101c00`) and biased (`0x00101c10`) kernels;
+/// relu applies after bias addition and no other word moves.
+void fuseConvPostOperation(Program &program, PostOperation operation);
 
 /// Fuses a decoded post-operation into the two-task Apple matvec form.
 /// Verified byte-exact against the `chain_pair_mm_relu` oracle: the compute

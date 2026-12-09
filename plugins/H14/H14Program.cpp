@@ -1136,11 +1136,32 @@ void fuseElementwisePostOperation(Program &program, PostOperation operation) {
     const auto word = h14RegisterOffset(program.taskStream, span.first,
                                         span.second, 0x900);
     const auto value = loadLE32(program.taskStream, word);
-    if (value != 0x00080000)
+    if (value != 0x00080000 && value != 0x00080004 && value != 0x00080008 &&
+        value != 0x0008000c && value != 0x000c0000)
         throw std::invalid_argument(
-            "h14.chain-unrepresentable-edge: elementwise PE word is not the "
-            "decoded no-post-operation form 0x00080000");
+            "h14.chain-unrepresentable-edge: elementwise PE word is not a "
+            "decoded no-post-operation binary form");
     storeLE32(program.taskStream, word, value | 0x20u);
+}
+
+void fuseConvPostOperation(Program &program, PostOperation operation) {
+    if (operation != PostOperation::Relu)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: only the relu post-operation has a "
+            "decoded convolution epilogue");
+    if (program.taskCount != 1)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: convolution post-operation fusion "
+            "is decoded only for one-task parity programs");
+    const auto span = h14TaskSpan(program.taskStream, 0);
+    const auto word = h14RegisterOffset(program.taskStream, span.first,
+                                        span.second, 0xd04);
+    const auto value = loadLE32(program.taskStream, word);
+    if (value != 0x00101c00 && value != 0x00101c10)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: convolution task is not a decoded "
+            "no-post-operation form (0x00101c00 or 0x00101c10)");
+    storeLE32(program.taskStream, word, value | 0x00010000u);
 }
 
 void fuseMatmulPostOperation(Program &program, PostOperation operation) {
