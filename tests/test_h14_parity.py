@@ -77,7 +77,7 @@ def write_weights(oracle, root):
     else:
         assert description["value"] == "fp16(0x1p-1)", oracle["case"]
         payload = mint_oracles.half_payload(description["payload_bytes"] // 2)
-    (root / "weights.bin").write_bytes(mint_oracles.blob(payload))
+    (root / "weights.bin").write_bytes(mint_oracles.oracle_blob(payload))
 
 
 def grid_probe_oracles():
