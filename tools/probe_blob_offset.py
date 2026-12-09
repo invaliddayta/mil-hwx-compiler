@@ -10,6 +10,10 @@ returns a window shifted by the whole 64-byte chunk header, silently
 miscompiling the constant. The compiler must reject it loudly with
 ane.model.legacy-relative-blob-offset.
 
+Case 3 (abs0): subheader at 64, absolute payload offset 0 - a file-start
+read where the constant's leading elements are the blob header, as Apple's
+artifacts and the parity fixtures carry it. The compiler must accept it.
+
 Run:  tools/probe_blob_offset.py build/mil-hwxc
 """
 import os
@@ -66,6 +70,12 @@ def main(hwxc: str) -> int:
     h_rel = bytearray(88)
     struct.pack_into("<IIQQ", h_rel, 64, 0xDEADBEEF, 1, len(blob), 24)
     case("rel24", bytes(h_rel), 0, "ane.model.legacy-relative-blob-offset")
+
+    # payloadOffset=0 is an absolute file-start read: the constant's leading
+    # elements are the blob header, matching what Apple's artifacts carry.
+    h_zero = bytearray(128)
+    struct.pack_into("<IIQQ", h_zero, 64, 0xDEADBEEF, 1, len(blob), 0)
+    case("abs0", bytes(h_zero), 1, None)
 
     print("PROBE-DONE" if ok else "PROBE-FAILED")
     return 0 if ok else 1
