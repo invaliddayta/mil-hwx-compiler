@@ -401,9 +401,9 @@ void storeLE32(std::vector<std::uint8_t> &bytes, std::size_t offset,
 /// 0:14 and a word count minus one in bits 15:20. A scatter record (bit 31
 /// set) holds the same base and a 16-bit following-word mask in bits 15:30;
 /// its payload is the base word followed by every masked word, ascending.
-std::size_t h14RegisterOffset(const std::vector<std::uint8_t> &stream,
-                              std::size_t offset, std::size_t bytes,
-                              std::uint32_t address) {
+bool findH14RegisterOffset(const std::vector<std::uint8_t> &stream,
+                           std::size_t offset, std::size_t bytes,
+                           std::uint32_t address, std::size_t &foundOffset) {
     if (offset + 32 > stream.size() || bytes < 32 || offset + bytes > stream.size())
         throw std::invalid_argument("h14.chain-unrepresentable-edge: task image is truncated");
     if (address % sizeof(std::uint32_t))
@@ -417,16 +417,19 @@ std::size_t h14RegisterOffset(const std::vector<std::uint8_t> &stream,
         const auto base = header & 0x7fff;
         if (header & 0x80000000u) {
             const auto mask = static_cast<std::uint16_t>((header >> 15) & 0xffff);
-            if (address == base * sizeof(std::uint32_t))
-                return cursor + sizeof(std::uint32_t);
+            if (address == base * sizeof(std::uint32_t)) {
+                foundOffset = cursor + sizeof(std::uint32_t);
+                return true;
+            }
             if (address > base * sizeof(std::uint32_t)) {
                 const auto bit = address / sizeof(std::uint32_t) - base - 1;
                 if (bit < 16 && (mask >> bit) & 1) {
                     std::size_t preceding = 1;
                     for (std::size_t lower = 0; lower != bit; ++lower)
                         preceding += (mask >> lower) & 1;
-                    return cursor + sizeof(std::uint32_t) +
-                           preceding * sizeof(std::uint32_t);
+                    foundOffset = cursor + sizeof(std::uint32_t) +
+                                  preceding * sizeof(std::uint32_t);
+                    return true;
                 }
             }
             std::size_t payload = 1;
@@ -435,15 +438,30 @@ std::size_t h14RegisterOffset(const std::vector<std::uint8_t> &stream,
         } else {
             const auto count = ((header >> 15) & 0x3f) + 1;
             if (address >= base * sizeof(std::uint32_t) &&
-                address < (base + count) * sizeof(std::uint32_t))
-                return cursor + sizeof(std::uint32_t) + address -
-                       base * sizeof(std::uint32_t);
+                address < (base + count) * sizeof(std::uint32_t)) {
+                foundOffset = cursor + sizeof(std::uint32_t) + address -
+                              base * sizeof(std::uint32_t);
+                return true;
+            }
             cursor += sizeof(std::uint32_t) + count * sizeof(std::uint32_t);
         }
     }
+    return false;
+}
+
+std::size_t h14RegisterOffset(const std::vector<std::uint8_t> &stream,
+                              std::size_t offset, std::size_t bytes,
+                              std::uint32_t address) {
+    std::size_t foundOffset = 0;
+    if (findH14RegisterOffset(stream, offset, bytes, address, foundOffset))
+        return foundOffset;
     throw std::invalid_argument(
         "h14.chain-unrepresentable-edge: task image does not carry the decoded "
         "register record");
+}
+
+bool isPositiveFiniteFp16(std::uint16_t bits) {
+    return bits != 0 && (bits & 0x8000u) == 0 && (bits & 0x7c00u) != 0x7c00u;
 }
 
 /// Byte span of one task inside the stream: H14 pads every task to 16 bytes
@@ -694,19 +712,47 @@ Program encodeExpScaledChainParity(std::uint32_t channels) {
     return program;
 }
 
-bool supportsNormParity(NormOperation operation, NormShape shape) {
+bool supportsNormParity(NormOperation operation, NormShape shape,
+                        std::uint16_t epsilonBits) {
+    if (operation == NormOperation::LayerNorm &&
+        !isPositiveFiniteFp16(epsilonBits))
+        return false;
     return normTemplate(operation, shape);
 }
 
-Program encodeNormParity(NormOperation operation, NormShape shape) {
+Program encodeNormParity(NormOperation operation, NormShape shape,
+                         std::uint16_t epsilonBits) {
     const auto *source = normTemplate(operation, shape);
     if (!source)
         throw std::invalid_argument(
             "H14 normalization geometry is outside the decoded parity envelope");
+    if (operation == NormOperation::LayerNorm &&
+        !isPositiveFiniteFp16(epsilonBits))
+        throw std::invalid_argument(
+            "H14 layer_norm epsilon must be a positive finite fp16 value");
     Program program = streamProgram(source->text, source->textWords,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
+    if (operation == NormOperation::LayerNorm && epsilonBits != 0x00a8u) {
+        std::size_t matchedOffset = 0;
+        std::size_t matches = 0;
+        for (std::uint32_t task = 0; task != program.taskCount; ++task) {
+            const auto span = h14TaskSpan(program.taskStream, task);
+            std::size_t word = 0;
+            if (findH14RegisterOffset(program.taskStream, span.first,
+                                      span.second, 0x908, word) &&
+                loadLE32(program.taskStream, word) == 0x3c0000a8u) {
+                matchedOffset = word;
+                ++matches;
+            }
+        }
+        if (matches != 1)
+            throw std::logic_error(
+                "H14 layer_norm stream does not carry a unique 0x908 epsilon word");
+        storeLE32(program.taskStream, matchedOffset,
+                  0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
+    }
     program.constants = normConstants(source->constants, source->constantBytes);
     program.scratchDescriptorWord = source->scratchDescriptorWord;
     program.inputs = {elementwiseTensor(5, source->input)};
