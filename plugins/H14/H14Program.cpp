@@ -611,9 +611,24 @@ std::vector<std::size_t> taskSizes(const std::vector<std::uint8_t> &stream) {
     return sizes;
 }
 
+bool h14AffineScalarOp(Generation generation, BinaryOperation operation) {
+    return generation == Generation::H14 &&
+           (operation == BinaryOperation::Add ||
+            operation == BinaryOperation::Multiply ||
+            operation == BinaryOperation::Subtract);
+}
+
+bool supportsScalarBits(Generation generation, BinaryOperation operation,
+                        std::uint16_t scalarBits) {
+    if ((scalarBits & 0x7c00u) == 0x7c00u) return false;
+    return scalarBits == 0x3800u || h14AffineScalarOp(generation, operation);
+}
+
 bool supportsElementwise(Generation generation, BinaryOperation operation,
                          ElementwiseShape shape, ElementwiseShape operand,
-                         bool scalarConstant) {
+                         bool scalarConstant, std::uint16_t scalarBits) {
+    if (scalarConstant && !supportsScalarBits(generation, operation, scalarBits))
+        return false;
     const auto kind = scalarConstant ? ElementwiseKind::BinaryScalar
                                      : ElementwiseKind::BinaryRuntime;
     return elementwiseTemplate(generation, kind,
@@ -639,10 +654,44 @@ Program encodeElementwise(Generation generation, BinaryOperation operation,
     if (!source)
         throw std::invalid_argument(std::string(generationName(generation)) +
             " binary operation is outside the decoded parity envelope");
-    if (scalarConstant && scalarBits != 0x3800)
+    if (scalarConstant && !supportsScalarBits(generation, operation, scalarBits))
         throw std::invalid_argument(std::string(generationName(generation)) +
             " scalar operation requires the decoded fp16 0.5 operand");
-    return oracleProgram(*source, scalarConstant ? 1 : 2);
+    Program program = oracleProgram(*source, scalarConstant ? 1 : 2);
+    if (scalarConstant && scalarBits != 0x3800u) {
+        if (program.taskCount != 1)
+            throw std::logic_error(
+                "H14 affine scalar template must carry exactly one task");
+        const auto span = h14TaskSpan(program.taskStream, 0);
+        const auto wordOffset = h14RegisterOffset(
+            program.taskStream, span.first, span.second, 0x904u);
+        const auto current = loadLE32(program.taskStream, wordOffset);
+        std::uint32_t expected = 0;
+        std::uint32_t patched = 0;
+        switch (operation) {
+        case BinaryOperation::Add:
+            expected = 0x3c003800u;
+            patched = (0x3c00u << 16) | static_cast<std::uint32_t>(scalarBits);
+            break;
+        case BinaryOperation::Multiply:
+            expected = 0x38000000u;
+            patched = static_cast<std::uint32_t>(scalarBits) << 16;
+            break;
+        case BinaryOperation::Subtract:
+            expected = 0x3c00b800u;
+            patched = (0x3c00u << 16) |
+                      static_cast<std::uint32_t>(scalarBits ^ 0x8000u);
+            break;
+        default:
+            throw std::logic_error(
+                "H14 scalar patching invoked for non-affine operation");
+        }
+        if (current != expected)
+            throw std::logic_error(
+                "H14 affine scalar register 0x904 differs from decoded 0.5 template");
+        storeLE32(program.taskStream, wordOffset, patched);
+    }
+    return program;
 }
 
 Program encodeElementwise(Generation generation, UnaryOperation operation,

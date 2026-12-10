@@ -301,6 +301,7 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h14_biased_linear.py $(BUILD)/mil-hwxc
 	python3 tests/test_generic_relu.py $(BUILD)/mil-hwxc
 	python3 tests/test_generic_unary.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_scalar_constants.py $(BUILD)/mil-hwxc
 	python3 tests/test_exp_scaled_chain_case.py
 	python3 tests/test_h14_exp_chain_cli.py $(BUILD)/mil-hwxc
 

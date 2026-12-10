@@ -663,7 +663,8 @@ static BOOL parityPlan(ANEGraphOperation *operation,
         operation.arguments.count != 2 || !y || constantValue(x)) return NO;
     BOOL runtime = !constantValue(y);
     // A runtime operand may be any decoded broadcast surface, not just the
-    // result's own; a constant operand is the decoded fp16 0.5 scalar.
+    // result's own; a constant operand is a finite fp16 scalar supported by
+    // the target's elementwise scalar encoder.
     ane::h14::ElementwiseShape operands[2];
     NSUInteger operandCount = 0;
     if (runtime) {
@@ -672,8 +673,7 @@ static BOOL parityPlan(ANEGraphOperation *operation,
     } else if (y.type.kind != ANEValueTypeKindScalar ||
                y.type.elementType != ANEElementTypeFP16 ||
                y.producer.arguments.count ||
-               !fp16Scalar(y.producer.attributes[@"val"], &candidate.scalarBits) ||
-               candidate.scalarBits != 0x3800) {
+               !fp16Scalar(y.producer.attributes[@"val"], &candidate.scalarBits)) {
         return NO;
     }
     for (NSUInteger index = 0; index < shapeCount; ++index)
@@ -682,7 +682,8 @@ static BOOL parityPlan(ANEGraphOperation *operation,
             const ane::h14::ElementwiseShape operand =
                 runtime ? operands[operandIndex] : shapes[index];
             if (!ane::h14::supportsElementwise(generation,
-                    candidate.binaryOperation, shapes[index], operand, !runtime))
+                    candidate.binaryOperation, shapes[index], operand, !runtime,
+                    candidate.scalarBits))
                 continue;
             candidate.shape = shapes[index];
             candidate.operand = operand;
