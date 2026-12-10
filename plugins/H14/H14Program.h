@@ -130,15 +130,22 @@ Program encodeElementwise(Generation generation, UnaryOperation operation,
 bool supportsMatvecParity(Generation generation, MatvecShape shape);
 /// Encodes Apple's two-task matvec form. `weights` is the [columns, reduction]
 /// row-major fp16 constant, exactly the bytes the MIL blob reference resolves
-/// to. H14 packs it into the constant section; H17 and H18 put the same
-/// packed bytes in __KERN_0 behind a zero constant section.
+/// to. On H14, an optional rank-1 `[columns]` fp16 `bias` may be folded into
+/// the constant section (NE `0xd04 |= 0x10`, per-lane interleaved bias rows,
+/// updated KDMA offsets/sizes). H17 and H18 put the unbiased packed weight in
+/// __KERN_0 behind a zero constant section and refuse a non-null `bias`.
 Program encodeMatvecParity(Generation generation, MatvecShape shape,
-                           const std::uint8_t *weights, std::size_t weightBytes);
+                           const std::uint8_t *weights, std::size_t weightBytes,
+                           const std::uint8_t *bias = nullptr,
+                           std::size_t biasBytes = 0);
 /// Apple's constant-section permutation for a [columns, reduction] fp16
-/// weight, proven byte-for-byte by research/mint_h14_matvec_probes.py.
+/// weight (and optional `[columns]` fp16 bias on H14), proven byte-for-byte by
+/// research/mint_h14_matvec_probes.py and `chain_pair_mm_bias_d256_s64`.
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
                                             const std::uint8_t *weights,
-                                            std::size_t weightBytes);
+                                            std::size_t weightBytes,
+                                            const std::uint8_t *bias = nullptr,
+                                            std::size_t biasBytes = 0);
 /// True when the decoded Apple corpus covers the scaled exp chain at this channel count: one MIL program of exp, mul by a scalar, add a
 /// scalar, mul, mul by a scalar, which Apple emits as three tasks.
 bool supportsExpScaledChainParity(std::uint32_t channels);
@@ -192,9 +199,11 @@ void fuseElementwisePostOperation(Program &program, PostOperation operation);
 void fuseConvPostOperation(Program &program, PostOperation operation);
 
 /// Fuses a decoded post-operation into the two-task Apple matvec form.
-/// Verified byte-exact against the `chain_pair_mm_relu` oracle: the compute
-/// task's NE word `0xd04` carries the clamp bit `0x00010000` and no other
-/// word moves. Throws unless the compute task is the decoded no-post-op form.
+/// Verified byte-exact against `chain_pair_mm_relu_d256_s64` (`0x00101c00 ->
+/// 0x00111c00`) and `chain_pair_mm_bias_relu_d256_s64` (`0x00101c10 ->
+/// 0x00111c10`): the compute task's NE word `0xd04` carries the clamp bit
+/// `0x00010000` and no other word moves. Throws unless the compute task is one
+/// of those two decoded no-post-op forms.
 void fuseMatmulPostOperation(Program &program, PostOperation operation);
 
 /// The 128-byte lookup table a decoded H14 unary epilogue applies,
