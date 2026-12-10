@@ -554,6 +554,271 @@ constexpr std::size_t headerFieldsBytes = 0x6a8;
 constexpr std::size_t channelCount = 32;
 constexpr std::size_t tensorFields = 6;
 
+constexpr std::uint64_t maxSingleTileSpatialElementwiseL2Bytes = 0x80a00ull;
+
+std::uint32_t spatialElementwiseL2RowBytes(std::uint32_t width) {
+    const std::uint32_t row = (width * 2u + 15u) & ~15u;
+    return row < 16u ? 16u : row;
+}
+
+std::uint32_t spatialElementwiseInRowBytes(std::uint32_t width) {
+    return (width * 2u + 63u) & ~63u;
+}
+
+/// H14 PE L2 SRAM bank-conflict stride padding: strides aligned to 1024 bytes
+/// take +32 bytes and odd 512-byte half-boundaries take +16 bytes, matching
+/// all decoded H14 spatial elementwise templates.
+std::uint32_t spatialElementwiseBankPad(std::uint32_t strideBytes) {
+    if (strideBytes == 0u) return 0u;
+    const std::uint32_t rem = strideBytes % 0x400u;
+    if (rem == 0u) return 0x20u;
+    if (rem == 0x200u) return 0x10u;
+    return 0u;
+}
+
+std::uint32_t spatialElementwiseLog2(std::uint32_t value) {
+    std::uint32_t shift = 0;
+    while ((std::uint32_t(1) << shift) < value) ++shift;
+    return shift;
+}
+
+void setSpatialElementwiseRegister(std::vector<std::uint8_t> &stream,
+                                   std::size_t taskOffset,
+                                   std::size_t taskBytes,
+                                   std::uint32_t address,
+                                   std::uint32_t value) {
+    const auto offset =
+        h14RegisterOffset(stream, taskOffset, taskBytes, address);
+    storeLE32(stream, offset, value);
+}
+
+bool isGenericSpatialBinaryOp(BinaryOperation operation) {
+    switch (operation) {
+        case BinaryOperation::Add:
+        case BinaryOperation::Multiply:
+        case BinaryOperation::Maximum:
+        case BinaryOperation::Minimum:
+        case BinaryOperation::Subtract:
+            return true;
+        case BinaryOperation::RealDivide:
+            return false;
+    }
+    return false;
+}
+
+bool isGenericSpatialLutUnaryOp(UnaryOperation operation) {
+    switch (operation) {
+        case UnaryOperation::Exponential:
+        case UnaryOperation::Gelu:
+        case UnaryOperation::LeakyRelu:
+        case UnaryOperation::Sigmoid:
+        case UnaryOperation::Silu:
+        case UnaryOperation::Tanh:
+        case UnaryOperation::GeluSigmoidApproximation:
+        case UnaryOperation::GeluTanhApproximation:
+        case UnaryOperation::Elu:
+            return true;
+        case UnaryOperation::Absolute:
+        case UnaryOperation::Relu:
+        case UnaryOperation::ReciprocalSquareRoot:
+        case UnaryOperation::SquareRoot:
+        case UnaryOperation::Softplus:
+            return false;
+    }
+    return false;
+}
+
+const OracleTaskTemplate *genericSpatialBinaryAnchor(Generation generation,
+                                                     BinaryOperation operation,
+                                                     ElementwiseShape shape,
+                                                     ElementwiseShape operand,
+                                                     bool scalarConstant) {
+    if (generation != Generation::H14 || scalarConstant ||
+        !isGenericSpatialBinaryOp(operation) || !sameShape(shape, operand))
+        return nullptr;
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t h = shape.height;
+    const std::uint32_t w = shape.width;
+    if (c < 16u || c > 16384u || (c % 16u) != 0u) return nullptr;
+    if (h != 4u && h != 8u && h != 16u) return nullptr;
+    if (w < 1u || w > 32u) return nullptr;
+    const std::uint64_t l2Row = spatialElementwiseL2RowBytes(w);
+    const std::uint64_t r514 = static_cast<std::uint64_t>(c) * l2Row;
+    if (r514 > maxSingleTileSpatialElementwiseL2Bytes) return nullptr;
+    const std::uint64_t r510 =
+        r514 + spatialElementwiseBankPad(static_cast<std::uint32_t>(r514));
+    const std::uint64_t r51c = r510 * h;
+    const std::uint64_t r534 = r51c * 2u;
+    if (r534 > maxSingleTileSpatialElementwiseL2Bytes) return nullptr;
+    const ElementwiseShape anchorShape{64, 8, 8};
+    const auto *anchor = elementwiseTemplate(
+        Generation::H14, ElementwiseKind::BinaryRuntime,
+        static_cast<std::uint8_t>(operation), anchorShape, anchorShape);
+    return (anchor && anchor->taskCount == 1u) ? anchor : nullptr;
+}
+
+Program genericSpatialBinaryProgram(const OracleTaskTemplate &anchor,
+                                    ElementwiseShape shape) {
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t h = shape.height;
+    const std::uint32_t w = shape.width;
+    const std::uint32_t l2Row = spatialElementwiseL2RowBytes(w);
+    const std::uint32_t inRow = spatialElementwiseInRowBytes(w);
+    const std::uint32_t plane = h * inRow;
+    const std::uint64_t surfaceBytes =
+        static_cast<std::uint64_t>(c) * plane;
+    const std::uint32_t r514 = c * l2Row;
+    const std::uint32_t r510 = r514 + spatialElementwiseBankPad(r514);
+    const std::uint32_t r51c = r510 * h;
+    const std::uint32_t r534 = r51c * 2u;
+    const std::uint32_t hw = (h << 16) | w;
+    const std::uint32_t r30 = (spatialElementwiseLog2(h) << 4) | 4u;
+    const std::uint32_t udw =
+        static_cast<std::uint32_t>((surfaceBytes * 3ull * 3ull) / 102400ull);
+
+    Program program = oracleProgram(anchor, 2);
+    program.inputs = {elementwiseTensor(5, shape), elementwiseTensor(6, shape)};
+    program.output = elementwiseTensor(4, shape);
+    const auto span = h14TaskSpan(program.taskStream, 0);
+    storeLE32(program.taskStream, span.first + sizeof(std::uint32_t), udw);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0000u, hw);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x000cu, c);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0010u, c);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0014u, hw);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x002cu, h);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0030u, r30);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x050cu, l2Row);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0510u, r510);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0514u, r514);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0518u, r514);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x051cu, r51c);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0520u, l2Row);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0524u, r510);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0528u, r514);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x052cu, r514);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0534u, r534);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1118u, inRow);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x111cu, plane);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1130u, inRow);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1134u, plane);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1510u, inRow);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1514u, plane);
+    program.unresolvedDescriptorWord = udw;
+    return program;
+}
+
+const OracleTaskTemplate *genericSpatialUnaryAnchor(Generation generation,
+                                                    UnaryOperation operation,
+                                                    ElementwiseShape shape) {
+    if (generation != Generation::H14 || !isGenericSpatialLutUnaryOp(operation))
+        return nullptr;
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t h = shape.height;
+    const std::uint32_t w = shape.width;
+    if (c < 16u || c > 16384u || (c % 16u) != 0u) return nullptr;
+    if (h != w || (h != 8u && h != 16u && h != 32u)) return nullptr;
+    const std::uint64_t l2Row = spatialElementwiseL2RowBytes(w);
+    const std::uint64_t r514 = static_cast<std::uint64_t>(c) * l2Row;
+    if (r514 == 0u || (r514 % 0x400ull) != 0u ||
+        r514 > maxSingleTileSpatialElementwiseL2Bytes)
+        return nullptr;
+    const std::uint64_t r510 = r514 + l2Row + 0x10ull;
+    const std::uint64_t r534 = r510 * h;
+    if (r534 > maxSingleTileSpatialElementwiseL2Bytes) return nullptr;
+    if (unaryLutTable(operation).size() != 128u) return nullptr;
+    const ElementwiseShape anchorShape{64, 8, 8};
+    const auto *anchor = elementwiseTemplate(
+        Generation::H14, ElementwiseKind::Unary,
+        static_cast<std::uint8_t>(UnaryOperation::Gelu), anchorShape,
+        anchorShape);
+    return (anchor && anchor->taskCount == 1u) ? anchor : nullptr;
+}
+
+Program genericSpatialUnaryProgram(const OracleTaskTemplate &anchor,
+                                   UnaryOperation operation,
+                                   ElementwiseShape shape) {
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t h = shape.height;
+    const std::uint32_t w = shape.width;
+    const std::uint32_t l2Row = spatialElementwiseL2RowBytes(w);
+    const std::uint32_t inRow = spatialElementwiseInRowBytes(w);
+    const std::uint32_t plane = h * inRow;
+    const std::uint64_t surfaceBytes =
+        static_cast<std::uint64_t>(c) * plane;
+    const std::uint32_t r514 = c * l2Row;
+    const std::uint32_t r510 = r514 + l2Row + 0x10u;
+    const std::uint32_t r534 = r510 * h;
+    const std::uint32_t hw = (h << 16) | w;
+    const std::uint32_t r38 =
+        0x00200001u | ((7u - spatialElementwiseLog2(w)) << 16);
+    const std::uint32_t udw = static_cast<std::uint32_t>(
+        ((surfaceBytes * 2ull + 128ull) * 3ull) / 102400ull);
+
+    Program program = oracleProgram(anchor, 1);
+    program.inputs = {elementwiseTensor(5, shape)};
+    program.output = elementwiseTensor(4, shape);
+    program.constants = unaryLutTable(operation);
+    const auto span = h14TaskSpan(program.taskStream, 0);
+    storeLE32(program.taskStream, span.first + sizeof(std::uint32_t), udw);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0000u, hw);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x000cu, c);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0010u, c);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0014u, hw);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x002cu, h);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0038u, r38);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x050cu, l2Row);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0510u, r510);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0514u, r514);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0518u, r514);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x0534u, r534);
+    setSpatialElementwiseRegister(
+        program.taskStream, span.first, span.second, 0x0d10u,
+        operation == UnaryOperation::Exponential ? 0x00003dc5u : 0x00003c00u);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1118u, inRow);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x111cu, plane);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1510u, inRow);
+    setSpatialElementwiseRegister(program.taskStream, span.first, span.second,
+                                  0x1514u, plane);
+    program.unresolvedDescriptorWord = udw;
+    return program;
+}
+
 } // namespace
 
 std::vector<std::size_t> taskSizes(const std::vector<std::uint8_t> &stream) {
@@ -597,9 +862,12 @@ bool supportsElementwise(Generation generation, BinaryOperation operation,
                          bool scalarConstant) {
     const auto kind = scalarConstant ? ElementwiseKind::BinaryScalar
                                      : ElementwiseKind::BinaryRuntime;
-    return elementwiseTemplate(generation, kind,
-                               static_cast<std::uint8_t>(operation), shape,
-                               operand);
+    if (elementwiseTemplate(generation, kind,
+                            static_cast<std::uint8_t>(operation), shape,
+                            operand))
+        return true;
+    return genericSpatialBinaryAnchor(generation, operation, shape, operand,
+                                      scalarConstant) != nullptr;
 }
 
 bool supportsElementwise(Generation generation, UnaryOperation operation,
@@ -607,8 +875,10 @@ bool supportsElementwise(Generation generation, UnaryOperation operation,
     if (elementwiseTemplate(generation, ElementwiseKind::Unary,
                             static_cast<std::uint8_t>(operation), shape, shape))
         return true;
-    return operation == UnaryOperation::Relu &&
-           genericReluShape(generation, shape);
+    if (operation == UnaryOperation::Relu &&
+        genericReluShape(generation, shape))
+        return true;
+    return genericSpatialUnaryAnchor(generation, operation, shape) != nullptr;
 }
 
 Program encodeElementwise(Generation generation, BinaryOperation operation,
@@ -618,9 +888,13 @@ Program encodeElementwise(Generation generation, BinaryOperation operation,
                                      : ElementwiseKind::BinaryRuntime;
     const auto *source = elementwiseTemplate(
         generation, kind, static_cast<std::uint8_t>(operation), shape, operand);
-    if (!source)
+    if (!source) {
+        if (const auto *anchor = genericSpatialBinaryAnchor(
+                generation, operation, shape, operand, scalarConstant))
+            return genericSpatialBinaryProgram(*anchor, shape);
         throw std::invalid_argument(std::string(generationName(generation)) +
             " binary operation is outside the decoded parity envelope");
+    }
     if (scalarConstant && scalarBits != 0x3800)
         throw std::invalid_argument(std::string(generationName(generation)) +
             " scalar operation requires the decoded fp16 0.5 operand");
@@ -636,6 +910,9 @@ Program encodeElementwise(Generation generation, UnaryOperation operation,
         if (operation == UnaryOperation::Relu &&
             genericReluShape(generation, shape))
             return genericReluProgram(generation, shape);
+        if (const auto *anchor =
+                genericSpatialUnaryAnchor(generation, operation, shape))
+            return genericSpatialUnaryProgram(*anchor, operation, shape);
         throw std::invalid_argument(std::string(generationName(generation)) +
             " unary operation is outside the decoded parity envelope");
     }
