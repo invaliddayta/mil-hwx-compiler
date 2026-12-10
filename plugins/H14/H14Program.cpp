@@ -549,6 +549,150 @@ void validateTensor(const TensorLayout &tensor, std::uint32_t expectedIndex,
         throw std::invalid_argument(kind);
 }
 
+struct H14MatvecL2Config {
+    std::uint32_t l2Row;
+    std::uint32_t task0Config1c;
+    std::uint32_t task0Config28;
+    std::uint32_t task0Config38;
+};
+
+bool h14MatvecL2Config(std::uint32_t rows, H14MatvecL2Config &config) {
+    if (!rows || rows > 128) return false;
+    if (rows <= 8) {
+        config = {0x10u, 0u, 0x00014001u, 0x10230301u};
+    } else if (rows <= 16) {
+        config = {0x30u, 0u, 0x00014001u, 0x10230301u};
+    } else if (rows <= 32) {
+        config = {0x50u, 1u, 0x00024001u, 0x30230301u};
+    } else if (rows <= 64) {
+        config = {0x90u, 2u, 0x00044001u, 0x30220201u};
+    } else {
+        // Hardware reset default of 0x0001c is 3 (never emitted in Apple's
+        // scatter records across the H14 corpus; M=128 omits it).
+        config = {0x110u, 3u, 0x00084001u, 0x30210101u};
+    }
+    return true;
+}
+
+bool h14MatvecGroupLog2(std::uint32_t columns, std::uint32_t &groupLog2) {
+    if (columns == 32) {
+        groupLog2 = 1u;
+        return true;
+    }
+    if (columns == 64) {
+        groupLog2 = 2u;
+        return true;
+    }
+    if (columns == 128) {
+        groupLog2 = 3u;
+        return true;
+    }
+    if (columns >= 256 && columns <= 8192 && columns % 256 == 0) {
+        groupLog2 = 4u;
+        return true;
+    }
+    return false;
+}
+
+bool genericMatvecShape(Generation generation, MatvecShape shape) {
+    if (generation != Generation::H14) return false;
+    H14MatvecL2Config config{};
+    std::uint32_t groupLog2 = 0;
+    if (!h14MatvecL2Config(shape.rows, config) ||
+        !h14MatvecGroupLog2(shape.columns, groupLog2))
+        return false;
+    if (shape.reduction < 128 || shape.reduction > 8192 ||
+        shape.reduction % 16 != 0)
+        return false;
+    const std::uint64_t l2Bytes =
+        static_cast<std::uint64_t>(shape.reduction) * config.l2Row;
+    if (l2Bytes > 0x110000ull) return false;
+    const std::uint64_t totalProducts =
+        static_cast<std::uint64_t>(shape.reduction) * shape.columns;
+    if (totalProducts % 512ull != 0) return false;
+    const std::uint64_t planeBytes = totalProducts / 8ull;
+    if (!planeBytes || planeBytes * 15ull > std::numeric_limits<std::uint32_t>::max())
+        return false;
+    const MatvecShape baseShape{shape.rows == 1 ? 1u : 2u, 256u, 256u};
+    return matvecTemplate(generation, baseShape) != nullptr;
+}
+
+Program genericMatvecProgram(Generation generation, MatvecShape shape) {
+    H14MatvecL2Config config{};
+    std::uint32_t groupLog2 = 0;
+    if (!genericMatvecShape(generation, shape) ||
+        !h14MatvecL2Config(shape.rows, config) ||
+        !h14MatvecGroupLog2(shape.columns, groupLog2))
+        throw std::invalid_argument(std::string(generationName(generation)) +
+            " matmul geometry is outside the decoded parity envelope");
+    const MatvecShape baseShape{shape.rows == 1 ? 1u : 2u, 256u, 256u};
+    const auto *source = matvecTemplate(generation, baseShape);
+    if (!source || source->taskCount != 2)
+        throw std::logic_error("H14 matvec base template is unavailable");
+
+    const std::uint64_t rows = shape.rows;
+    const std::uint64_t reduction = shape.reduction;
+    const std::uint64_t columns = shape.columns;
+    const std::uint64_t l2Bytes = reduction * config.l2Row;
+    const std::uint32_t l2Pages =
+        static_cast<std::uint32_t>(l2Bytes / 0x10000ull) + 1u;
+    const std::uint32_t l2PageMask = (1u << l2Pages) - 1u;
+    const std::uint32_t task0Cycles =
+        static_cast<std::uint32_t>((rows * reduction * 15ull) / 262144ull);
+    const std::uint32_t task1Cycles =
+        static_cast<std::uint32_t>(((reduction + rows) * columns * 15ull) /
+                                   256000ull);
+    const std::uint64_t planeBytes = (reduction * columns) / 8ull;
+
+    Program program = streamProgram(source->text, source->textWords,
+                                    source->taskCount,
+                                    source->programRecordCount, task1Cycles);
+    auto patch = [&](const std::pair<std::size_t, std::size_t> &span,
+                     std::uint32_t address, std::uint32_t value) {
+        const auto offset = h14RegisterOffset(program.taskStream, span.first,
+                                              span.second, address);
+        storeLE32(program.taskStream, offset, value);
+    };
+
+    const auto task0 = h14TaskSpan(program.taskStream, 0);
+    storeLE32(program.taskStream, task0.first + 4, task0Cycles);
+    storeLE32(program.taskStream, task0.first + 24, l2PageMask);
+    patch(task0, 0x00000u, 0x10000u | shape.reduction);
+    patch(task0, 0x0000cu, shape.rows);
+    patch(task0, 0x00010u, shape.rows);
+    patch(task0, 0x00014u, 0x10000u | shape.reduction);
+    patch(task0, 0x0001cu, config.task0Config1c);
+    patch(task0, 0x00028u, config.task0Config28);
+    patch(task0, 0x00038u, config.task0Config38);
+    patch(task0, 0x00508u, static_cast<std::uint32_t>(l2Bytes));
+    patch(task0, 0x00510u, shape.rows * 0x100u);
+    patch(task0, 0x00514u, shape.rows * 0x100u);
+    patch(task0, 0x00518u, shape.rows * 0x100u);
+    patch(task0, 0x00538u, config.l2Row);
+    if (shape.rows > 1) patch(task0, 0x0111cu, shape.reduction * 2u);
+
+    const auto task1 = h14TaskSpan(program.taskStream, 1);
+    storeLE32(program.taskStream, task1.first + 4, task1Cycles);
+    patch(task1, 0x00000u, 0x10000u | shape.rows);
+    patch(task1, 0x0000cu, shape.reduction);
+    patch(task1, 0x00010u, shape.columns);
+    patch(task1, 0x00014u, 0x10000u | shape.rows);
+    patch(task1, 0x0001cu, groupLog2);
+    patch(task1, 0x00038u,
+          reduction * columns >= 1024ull * 1024ull ? 0x10200001u : 0x10200005u);
+    patch(task1, 0x0050cu, config.l2Row);
+    patch(task1, 0x00534u, static_cast<std::uint32_t>(l2Bytes));
+    if (shape.rows > 1) patch(task1, 0x01514u, shape.columns * 2u);
+    for (std::uint32_t plane = 0; plane != 16; ++plane) {
+        if (plane != 0)
+            patch(task1, 0x0195cu + (plane - 1u) * 4u,
+                  static_cast<std::uint32_t>(plane * planeBytes));
+        patch(task1, 0x01998u + plane * 4u,
+              static_cast<std::uint32_t>(planeBytes));
+    }
+    return program;
+}
+
 constexpr std::size_t headerBytes = 0x1000;
 constexpr std::size_t headerFieldsBytes = 0x6a8;
 constexpr std::size_t channelCount = 32;
@@ -643,7 +787,8 @@ Program encodeElementwise(Generation generation, UnaryOperation operation,
 }
 
 bool supportsMatvecParity(Generation generation, MatvecShape shape) {
-    return matvecTemplate(generation, shape);
+    return matvecTemplate(generation, shape) != nullptr ||
+           genericMatvecShape(generation, shape);
 }
 
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
@@ -742,13 +887,14 @@ Program encodeMatvecParity(Generation generation, MatvecShape shape,
         throw std::invalid_argument(std::string(generationName(generation)) +
             " matmul bias folding is decoded only for H14");
     const auto *source = matvecTemplate(generation, shape);
-    if (!source)
+    if (!source && !genericMatvecShape(generation, shape))
         throw std::invalid_argument(std::string(generationName(generation)) +
             " matmul geometry is outside the decoded parity envelope");
-    Program program = streamProgram(source->text, source->textWords,
-                                    source->taskCount,
-                                    source->programRecordCount,
-                                    source->unresolvedDescriptorWord);
+    Program program = source
+        ? streamProgram(source->text, source->textWords, source->taskCount,
+                        source->programRecordCount,
+                        source->unresolvedDescriptorWord)
+        : genericMatvecProgram(generation, shape);
     auto packed = packMatvecWeights(shape, weights, weightBytes, bias, biasBytes);
     if (generation == Generation::H14) {
         if (bias) {

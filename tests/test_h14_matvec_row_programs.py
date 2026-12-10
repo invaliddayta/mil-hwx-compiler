@@ -117,8 +117,8 @@ def layout_problems(blob, m, k, n):
 
 
 def main():
-    # New decoded entries do not admit an unmeasured neighbour or other row count.
-    for m, k, n in ((64, 2048, 1024), (8, 2048, 2048)):
+    # Geometries outside the H14 generic matvec envelope still fail closed.
+    for m, k, n in ((129, 256, 256), (128, 8192, 256), (8, 256, 384)):
         try:
             compile_matvec(m, k, n, 1)
         except subprocess.CalledProcessError as error:

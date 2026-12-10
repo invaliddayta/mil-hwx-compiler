@@ -292,6 +292,7 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h14_fixture_programs.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_matvec_programs.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_matvec_row_programs.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_generic_matvec.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_unary_programs.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_strided_conv_weights.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_relu_fusion.py $(BUILD)/mil-hwxc
