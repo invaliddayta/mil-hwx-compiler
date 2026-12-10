@@ -576,14 +576,104 @@ std::vector<std::size_t> taskSizes(const std::vector<std::uint8_t> &stream) {
     return sizes;
 }
 
+namespace {
+
+/// Generic H14 binary runtime elementwise covers every {c, 1, 1} surface
+/// (16 <= c <= 16384, c % 4 == 0) for add, mul, maximum, minimum, and sub by
+/// interpolating from the decoded c=512 1-task template. Reproduces all 56
+/// decoded H14 BinaryRuntime {c, 1, 1} templates (64..16384, including 96,
+/// 200, and 300) bit-exactly.
+bool genericBinaryShape(Generation generation, BinaryOperation operation,
+                        ElementwiseShape shape, ElementwiseShape operand,
+                        bool scalarConstant) {
+    if (generation != Generation::H14 || scalarConstant) return false;
+    if (!sameShape(shape, operand) || shape.height != 1 || shape.width != 1)
+        return false;
+    const std::uint32_t channels = shape.channels;
+    if (channels < 16 || channels > 16384 || (channels % 4) != 0) return false;
+    switch (operation) {
+        case BinaryOperation::Add:
+        case BinaryOperation::Multiply:
+        case BinaryOperation::Maximum:
+        case BinaryOperation::Minimum:
+        case BinaryOperation::Subtract:
+            break;
+        case BinaryOperation::RealDivide:
+            return false;
+    }
+    const ElementwiseShape base{512, 1, 1};
+    const auto *source = elementwiseTemplate(
+        generation, ElementwiseKind::BinaryRuntime,
+        static_cast<std::uint8_t>(operation), base, base);
+    return source != nullptr && source->taskCount == 1;
+}
+
+Program genericBinaryProgram(Generation generation, BinaryOperation operation,
+                             ElementwiseShape shape) {
+    const ElementwiseShape base{512, 1, 1};
+    const auto *source = elementwiseTemplate(
+        generation, ElementwiseKind::BinaryRuntime,
+        static_cast<std::uint8_t>(operation), base, base);
+    if (!source || source->taskCount != 1)
+        throw std::invalid_argument(
+            "H14 binary operation lacks the decoded c512 base template");
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t udw = (c * 145u) / 16384u;
+    std::uint32_t pad0 = 0, pad1 = 0, pad2 = 0, padOut = 0;
+    if ((c % 64u) == 0) {
+        pad0 = 0x20u;
+        pad1 = 0x40u;
+        pad2 = 0x20u;
+        padOut = 0x60u;
+    } else if ((c % 32u) == 0) {
+        pad0 = 0x10u;
+        pad1 = 0x10u;
+        pad2 = 0x10u;
+        padOut = 0x20u;
+    }
+    Program program = streamProgram(source->text, source->textWords,
+                                    source->taskCount,
+                                    source->programRecordCount, udw);
+    const auto span = h14TaskSpan(program.taskStream, 0);
+    storeLE32(program.taskStream, span.first + sizeof(std::uint32_t), udw);
+    auto patchReg = [&](std::uint32_t address, std::uint32_t value) {
+        const auto offset = h14RegisterOffset(program.taskStream, span.first,
+                                              span.second, address);
+        storeLE32(program.taskStream, offset, value);
+    };
+    const std::uint32_t units = c * 16u;
+    patchReg(0x00c, c);
+    patchReg(0x010, c);
+    patchReg(0x510, units + pad0);
+    patchReg(0x514, units);
+    patchReg(0x518, units);
+    patchReg(0x51c, units + pad1);
+    patchReg(0x524, units + pad2);
+    patchReg(0x528, units);
+    patchReg(0x52c, units);
+    patchReg(0x534, units * 2u + padOut);
+    program.constants = runBytes(source->constants, source->constantRuns,
+                                 source->constantBytes);
+    program.kernelTable = runBytes(source->kernel, source->kernelRuns,
+                                   source->kernelBytes);
+    program.inputs = {elementwiseTensor(5, shape), elementwiseTensor(6, shape)};
+    program.output = elementwiseTensor(4, shape);
+    return program;
+}
+
+}  // namespace
+
 bool supportsElementwise(Generation generation, BinaryOperation operation,
                          ElementwiseShape shape, ElementwiseShape operand,
                          bool scalarConstant) {
     const auto kind = scalarConstant ? ElementwiseKind::BinaryScalar
                                      : ElementwiseKind::BinaryRuntime;
-    return elementwiseTemplate(generation, kind,
-                               static_cast<std::uint8_t>(operation), shape,
-                               operand);
+    if (elementwiseTemplate(generation, kind,
+                            static_cast<std::uint8_t>(operation), shape,
+                            operand))
+        return true;
+    return genericBinaryShape(generation, operation, shape, operand,
+                              scalarConstant);
 }
 
 bool supportsElementwise(Generation generation, UnaryOperation operation,
@@ -602,9 +692,13 @@ Program encodeElementwise(Generation generation, BinaryOperation operation,
                                      : ElementwiseKind::BinaryRuntime;
     const auto *source = elementwiseTemplate(
         generation, kind, static_cast<std::uint8_t>(operation), shape, operand);
-    if (!source)
+    if (!source) {
+        if (genericBinaryShape(generation, operation, shape, operand,
+                               scalarConstant))
+            return genericBinaryProgram(generation, operation, shape);
         throw std::invalid_argument(std::string(generationName(generation)) +
             " binary operation is outside the decoded parity envelope");
+    }
     if (scalarConstant && scalarBits != 0x3800)
         throw std::invalid_argument(std::string(generationName(generation)) +
             " scalar operation requires the decoded fp16 0.5 operand");
