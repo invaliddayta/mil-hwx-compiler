@@ -1057,9 +1057,333 @@ PackedStridedConv packConvStrided(std::uint32_t reduction,
     return result;
 }
 
+bool isPowerOfTwoU32(std::uint32_t value) {
+    return value != 0 && (value & (value - 1)) == 0;
+}
+
+std::uint32_t log2Pow2U32(std::uint32_t value) {
+    std::uint32_t shift = 0;
+    while (value > 1) {
+        value >>= 1;
+        ++shift;
+    }
+    return shift;
+}
+
+/// Exact packed weight-section byte count for stride-1 H14 convolution,
+/// matching `packConvWeights` without allocating the buffer.
+std::uint64_t genericConvConstantBytes(ConvShape shape) {
+    const std::uint64_t taps =
+        static_cast<std::uint64_t>(shape.kernel) * shape.kernelWidth;
+    const std::uint64_t biasRows = shape.bias ? 1 : 0;
+    if (shape.groups == shape.input.channels &&
+        shape.groups == shape.output.channels) {
+        const std::uint64_t slots = shape.output.channels / 16;
+        return alignUp(slots * (taps + biasRows) * 2, 64) * 16;
+    }
+    const std::uint64_t reduction =
+        static_cast<std::uint64_t>(shape.input.channels / shape.groups) * taps;
+    const std::uint64_t rows = reduction + biasRows;
+    if (shape.groups > 1) {
+        const std::uint32_t lanes =
+            std::max<std::uint32_t>(1, shape.output.channels / 64);
+        const std::uint64_t chunkCount = shape.output.channels / lanes / 16;
+        const std::uint64_t planeBytes = alignUp(rows * lanes * 2, 64);
+        return alignUp(chunkCount * planeBytes, 64) * 16;
+    }
+    const auto chunks = laneChunks(shape.output.channels, laneCap(shape.input));
+    std::uint64_t total = 0;
+    for (const auto lanes : chunks) total += rows * lanes * 2;
+    return alignUp(total, 64) * 16;
+}
+
+struct GenericConvParams {
+    bool isDepthwise;
+    std::uint32_t inPerGroup;
+    std::uint32_t outPerGroup;
+    std::uint32_t laneShift;
+    std::uint32_t l2RowBytes;
+    std::uint32_t l2Stride;
+    std::uint32_t l2PlaneBytes;
+    std::uint32_t l2TotalBytes;
+    std::uint32_t configWord;
+    std::uint64_t constantBytes;
+};
+
+/// Decoded single-task stride-1 H14 convolution envelope.
+///
+/// Covers square spatial extents in {1, 8, 16, 32, 64} with 1x1 or 3x3 kernels
+/// (same or valid padding) across dense (groups == 1), 4-group (groups == 4 at
+/// 16x16), and depthwise (groups == Cin == Cout at 16x16) forms within the
+/// decoded single-task SRAM (<= 0x80a00 bytes) and weight-section (<= 1 MiB for
+/// spatial >= 8, <= 2 MiB for 1x1) budgets.
+bool classifyGenericConv(ConvShape shape, GenericConvParams *out = nullptr) {
+    if (shape.stride != 1) return false;
+    const bool k1 = shape.kernel == 1 && shape.kernelWidth == 1;
+    const bool k3 = shape.kernel == 3 && shape.kernelWidth == 3;
+    if (!k1 && !k3) return false;
+    const std::uint32_t ih = shape.input.height;
+    const std::uint32_t iw = shape.input.width;
+    const std::uint32_t oh = shape.output.height;
+    const std::uint32_t ow = shape.output.width;
+    if (ih != iw) return false;
+    if (ih != 1 && ih != 8 && ih != 16 && ih != 32 && ih != 64) return false;
+
+    const bool isSame = (oh == ih && ow == iw);
+    const bool isValid = k3 && ih >= 3 && oh == ih - 2 && ow == iw - 2;
+    if (!isSame && !isValid) return false;
+
+    const std::uint32_t ic = shape.input.channels;
+    const std::uint32_t oc = shape.output.channels;
+    const std::uint32_t g = shape.groups;
+    if (!g || !ic || !oc || ic % g != 0 || oc % g != 0) return false;
+
+    const bool isDw = (g == ic && g == oc && g > 1);
+    const bool isG4 = (!isDw && g == 4);
+    const bool isDense = (g == 1);
+    if (!isDense && !isG4 && !isDw) return false;
+
+    std::uint32_t laneShift = 0;
+    if (isDw) {
+        if (ih != 16 || ic < 64 || ic > 1024 || ic % 16 != 0) return false;
+        laneShift = 0;
+    } else if (isG4) {
+        if (ih != 16 || ic < 64 || ic > 1024 || ic % 64 != 0) return false;
+        if (oc < 64 || oc > 1024 || oc % 64 != 0) return false;
+        const std::uint32_t lanes = oc / 64;
+        if (!isPowerOfTwoU32(lanes) || lanes > 16) return false;
+        laneShift = log2Pow2U32(lanes);
+    } else {
+        if (ic < 64 || ic > 1024 || ic % 16 != 0) return false;
+        if (oc < 64 || oc > 1024 || oc % 16 != 0) return false;
+        const auto chunks = laneChunks(oc, laneCap(shape.input));
+        if (chunks.empty() || !isPowerOfTwoU32(chunks.front())) return false;
+        laneShift = log2Pow2U32(chunks.front());
+    }
+
+    const std::uint64_t constBytes = genericConvConstantBytes(shape);
+    const std::uint64_t maxConstBytes = ih == 1 ? 0x200000ull : 0x100000ull;
+    if (!constBytes || constBytes > maxConstBytes || constBytes % 1024 != 0)
+        return false;
+
+    const std::uint32_t icG = isDw ? ic : ic / g;
+    const std::uint32_t ocG = isDw ? oc : oc / g;
+    const std::uint32_t l2Row =
+        static_cast<std::uint32_t>(std::max<std::uint64_t>(
+            16, alignUp(static_cast<std::uint64_t>(iw) * 2, 16)));
+    const std::uint64_t r514 = static_cast<std::uint64_t>(icG) * l2Row;
+
+    std::uint32_t configWord = 0;
+    std::uint32_t bankPad = 0;
+    if (ih == 64) {
+        configWord = 0x00210001u;
+        bankPad = 0x0u;
+    } else if (ih == 32) {
+        configWord = 0x00220001u;
+        bankPad = 0x50u;
+    } else if (ih == 16) {
+        const std::uint64_t taps = static_cast<std::uint64_t>(shape.kernel) *
+                                   shape.kernelWidth;
+        const bool heavy = !isDw &&
+                           static_cast<std::uint64_t>(icG) * taps >= 512 &&
+                           static_cast<std::uint64_t>(ocG) * taps >= 512;
+        configWord = heavy ? 0x00233301u : 0x00230001u;
+        bankPad = r514 == 0x200u ? 0x20u : 0x30u;
+    } else if (ih == 8) {
+        configWord = k3 ? 0x00244405u : 0x00233305u;
+        bankPad = 0x30u;
+    } else {
+        // ih == 1
+        const bool heavy = k3 || constBytes > 0x100000ull;
+        configWord = heavy ? 0x00244405u : 0x00200005u;
+        bankPad = heavy ? 0x30u : 0x0u;
+    }
+
+    const std::uint64_t r510 = r514 + bankPad;
+    const std::uint64_t r534 = r510 * ih;
+    // Stay strictly within the decoded non-height-tiled single-task SRAM
+    // budget (max verified 0x80a00 at 256x32x32 and 0x80300 at 1024x16x16).
+    if (r534 > 0x80a00ull || r514 > std::numeric_limits<std::uint32_t>::max())
+        return false;
+
+    if (out) {
+        out->isDepthwise = isDw;
+        out->inPerGroup = icG;
+        out->outPerGroup = ocG;
+        out->laneShift = laneShift;
+        out->l2RowBytes = l2Row;
+        out->l2Stride = static_cast<std::uint32_t>(r510);
+        out->l2PlaneBytes = static_cast<std::uint32_t>(r514);
+        out->l2TotalBytes = static_cast<std::uint32_t>(r534);
+        out->configWord = configWord;
+        out->constantBytes = constBytes;
+    }
+    return true;
+}
+
+void appendH14BitmaskRecord(std::vector<std::uint32_t> &words,
+                            std::uint32_t baseOffset,
+                            const std::vector<std::pair<std::uint32_t, std::uint32_t>> &entries) {
+    if (entries.empty() || entries.front().first != baseOffset)
+        throw std::logic_error("H14 sparse record must start at its base offset");
+    std::uint32_t mask = 0;
+    for (std::size_t i = 1; i != entries.size(); ++i) {
+        const std::uint32_t delta = (entries[i].first - baseOffset) / 4;
+        if (delta == 0 || delta > 16)
+            throw std::logic_error("H14 sparse record register offset out of bitmask range");
+        mask |= (1u << (delta - 1));
+    }
+    words.push_back(0x80000000u | (mask << 15) | (baseOffset / 4));
+    for (const auto &entry : entries) words.push_back(entry.second);
+}
+
+Program genericConvProgram(ConvShape shape, const GenericConvParams &params,
+                           std::vector<std::uint8_t> packed) {
+    if (packed.size() != params.constantBytes)
+        throw std::logic_error(
+            "H14 packed convolution section differs from the derived size");
+    const std::uint32_t laneBytes =
+        static_cast<std::uint32_t>(packed.size() / 16);
+    const std::uint32_t ih = shape.input.height;
+    const std::uint32_t iw = shape.input.width;
+    const std::uint32_t oh = shape.output.height;
+    const std::uint32_t ow = shape.output.width;
+
+    std::vector<std::uint32_t> body;
+    body.reserve(100);
+    // 1. KDMA control + channel enable masks (0x1900, 0x1918..0x1940).
+    body.push_back(0xfff00640u);
+    body.push_back(0x000102c0u);
+    for (int i = 0; i < 11; ++i) body.push_back(0x00000021u);
+    // 2. KDMA channel enable masks (0x1944..0x1954).
+    body.push_back(0x00020651u);
+    for (int i = 0; i < 5; ++i) body.push_back(0x00000021u);
+    // 3. KDMA lane offsets (0x195c..0x1994) and sizes (0x1998..0x19d4; omitted
+    //    when equal to the 0x40 hardware reset default).
+    if (laneBytes == 0x40u) {
+        body.push_back(0x00070657u);
+        for (std::uint32_t lane = 1; lane != 16; ++lane)
+            body.push_back(lane * laneBytes);
+    } else {
+        body.push_back(0x000f0657u);
+        for (std::uint32_t lane = 1; lane != 16; ++lane)
+            body.push_back(lane * laneBytes);
+        for (std::uint32_t lane = 0; lane != 16; ++lane)
+            body.push_back(laneBytes);
+    }
+
+    // 4. Common descriptor block (0x0000..0x003c).
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> common;
+    common.push_back({0x0000u, (ih << 16) | iw});
+    if (params.inPerGroup != 16) common.push_back({0x000cu, params.inPerGroup});
+    if (params.outPerGroup != 16) common.push_back({0x0010u, params.outPerGroup});
+    common.push_back({0x0014u, (oh << 16) | ow});
+    if (params.laneShift != 3) common.push_back({0x001cu, params.laneShift});
+    if (shape.kernel == 3 && shape.kernelWidth == 3) {
+        const bool isSame = (oh == ih && ow == iw);
+        common.push_back({0x0020u, isSame ? 0x5042a0c3u : 0x5000a0c3u});
+    }
+    if (params.isDepthwise) {
+        common.push_back({0x0028u, 0x00014001u});
+    } else if (shape.groups > 1) {
+        common.push_back({0x0028u, 0x00010000u | shape.groups});
+    }
+    common.push_back({0x002cu, oh});
+    common.push_back({0x0038u, params.configWord});
+    common.push_back({0x003cu, 0x00100000u});
+    appendH14BitmaskRecord(body, 0x0000u, common);
+
+    // 5. Input DMA (0x1100..0x1124) and 0x1150.
+    const std::uint32_t inRow =
+        static_cast<std::uint32_t>(alignUp(static_cast<std::uint64_t>(iw) * 2, 64));
+    const std::uint32_t inPlane = ih * inRow;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> inDma;
+    inDma.push_back({0x1100u, 0x00000e21u});
+    inDma.push_back({0x1108u, 0x000000ceu});
+    if (ih > 1) inDma.push_back({0x1118u, inRow});
+    inDma.push_back({0x111cu, inPlane});
+    if (shape.groups > 1 && !params.isDepthwise)
+        inDma.push_back({0x1124u, params.inPerGroup * inPlane});
+    appendH14BitmaskRecord(body, 0x1100u, inDma);
+    body.push_back(0x00000454u);
+    body.push_back(0x01002031u);
+
+    // 6. L2 SRAM staging block (0x0504..0x0534).
+    body.push_back(0x860f0141u);
+    body.push_back(0x00500172u);
+    body.push_back(params.l2RowBytes);
+    body.push_back(params.l2Stride);
+    body.push_back(params.l2PlaneBytes);
+    body.push_back(params.l2PlaneBytes);
+    body.push_back(0x0050017au);
+    body.push_back(params.l2TotalBytes);
+
+    // 7. Neural Engine compute block (0x0d04, 0x0d10).
+    body.push_back(0x80020341u);
+    body.push_back(0x00101c00u | (shape.bias ? 0x10u : 0u));
+    body.push_back(0x00003c00u);
+
+    // 8. Output DMA (0x1500..0x1520).
+    const std::uint32_t outRow =
+        static_cast<std::uint32_t>(alignUp(static_cast<std::uint64_t>(ow) * 2, 64));
+    const std::uint32_t outPlane = oh * outRow;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> outDma;
+    outDma.push_back({0x1500u, 0x01000e31u});
+    if (oh > 1) outDma.push_back({0x1510u, outRow});
+    outDma.push_back({0x1514u, outPlane});
+    if (shape.groups > 1 && !params.isDepthwise)
+        outDma.push_back({0x151cu, params.outPerGroup * outPlane});
+    outDma.push_back({0x1520u, 0x01302031u});
+    appendH14BitmaskRecord(body, 0x1500u, outDma);
+
+    // 9. Patch records for KDMA, input DMA, and output DMA base addresses.
+    body.push_back(0x20808642u);
+    body.push_back(0u);
+    body.push_back(0u);
+    body.push_back(0x22008444u);
+    body.push_back(0u);
+    body.push_back(0u);
+    body.push_back(0x22808542u);
+    body.push_back(0u);
+    body.push_back(0u);
+
+    const std::uint32_t taskWords = static_cast<std::uint32_t>(8 + body.size());
+    const std::uint64_t inBytes =
+        static_cast<std::uint64_t>(shape.input.channels) * inPlane;
+    const std::uint64_t outBytes =
+        static_cast<std::uint64_t>(shape.output.channels) * outPlane;
+    const std::uint32_t udw = static_cast<std::uint32_t>(
+        (inBytes + outBytes + packed.size()) * 3 / 102400);
+
+    std::vector<std::uint32_t> words;
+    words.reserve(4 + taskWords);
+    words.push_back(0u);
+    words.push_back(0u);
+    words.push_back(0u);
+    words.push_back(0u);
+    words.push_back(taskWords << 16);
+    words.push_back(udw);
+    words.push_back(0x0000002au);
+    words.push_back(0u);
+    words.push_back(0x00fff868u);
+    words.push_back(0u);
+    words.push_back(0u);
+    words.push_back(0x00050001u);
+    words.insert(words.end(), body.begin(), body.end());
+
+    Program program = streamProgram(words.data(), words.size(), 1, 0x11u, udw);
+    program.constants = std::move(packed);
+    program.inputs = {convTensor(5, shape.input)};
+    program.output = convTensor(4, shape.output);
+    program.scratchDescriptorWord = 0;
+    return program;
+}
+
 } // namespace
 
-bool supportsConvParity(ConvShape shape) { return convTemplate(shape); }
+bool supportsConvParity(ConvShape shape) {
+    return convTemplate(shape) || classifyGenericConv(shape);
+}
 
 std::vector<std::uint8_t> packConvWeights(ConvShape shape,
                                           const std::uint8_t *weights,
@@ -1095,9 +1419,15 @@ Program encodeConvParity(ConvShape shape, const std::uint8_t *weights,
                          std::size_t weightBytes, const std::uint8_t *bias,
                          std::size_t biasBytes) {
     const auto *source = convTemplate(shape);
-    if (!source)
-        throw std::invalid_argument(
-            "H14 convolution geometry is outside the decoded parity envelope");
+    if (!source) {
+        GenericConvParams params{};
+        if (!classifyGenericConv(shape, &params))
+            throw std::invalid_argument(
+                "H14 convolution geometry is outside the decoded parity envelope");
+        auto packed =
+            packConvWeights(shape, weights, weightBytes, bias, biasBytes);
+        return genericConvProgram(shape, params, std::move(packed));
+    }
     Program program = streamProgram(source->text, source->textWords,
                                     source->taskCount,
                                     source->programRecordCount,
