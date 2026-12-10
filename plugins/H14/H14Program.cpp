@@ -1,6 +1,7 @@
 #include "H14Program.h"
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -712,20 +713,150 @@ Program encodeExpScaledChainParity(std::uint32_t channels) {
     return program;
 }
 
+namespace {
+
+std::uint32_t fp32Bits(float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+bool isGenericReduceOp(NormOperation operation) {
+    return operation == NormOperation::ReduceSum ||
+           operation == NormOperation::ReduceMean ||
+           operation == NormOperation::ReduceMax;
+}
+
+std::uint32_t reduceDescriptorWord(NormOperation operation,
+                                   std::uint32_t channels) {
+    if (operation == NormOperation::ReduceMax)
+        return unaryDescriptorWord(Generation::H14, channels);
+    return channels * 7u / 4096u;
+}
+
+/// Generic H14 channel reductions cover every {c,1,1} -> {1,1,1} axis-1
+/// reduction with 16 <= c <= 16384 and c % 16 == 0 (for both keep_dims=true
+/// and keep_dims=false) by interpolating the decoded c64/c512 templates.
+/// The 16384 ceiling matches the hardware-verified single-task channel limit
+/// for H14 reduce_sum/reduce_mean on Apple M2 (t8112) silicon (c >= 24576
+/// hangs the single-task reduce_sum/reduce_mean hardware stream).
+bool genericReduceShape(NormOperation operation, NormShape shape) {
+    if (!isGenericReduceOp(operation) || shape.axisMask != 0x02u ||
+        shape.input.channels < 16u || shape.input.channels > 16384u ||
+        (shape.input.channels % 16u) != 0u ||
+        shape.input.height != 1u || shape.input.width != 1u ||
+        shape.output.channels != 1u || shape.output.height != 1u ||
+        shape.output.width != 1u)
+        return false;
+    const NormShape wide{{512, 1, 1}, {1, 1, 1}, 0x02u, true};
+    const NormShape narrow{{64, 1, 1}, {1, 1, 1}, 0x02u, true};
+    const auto *source = normTemplate(operation, wide);
+    const auto *other = normTemplate(operation, narrow);
+    return source && other &&
+           source->taskCount == 1u && other->taskCount == 1u &&
+           source->textWords == other->textWords &&
+           source->programRecordCount == other->programRecordCount &&
+           source->constants == other->constants &&
+           source->constantBytes == other->constantBytes &&
+           source->scratchDescriptorWord == other->scratchDescriptorWord;
+}
+
+/// Across the seven decoded H14 {c,1,1} -> {1,1,1} axis-1 reduction oracles
+/// (c in 64..4096) and the keep_dims=false c512 oracles, the single-task
+/// stream varies only at the descriptor word (index 5), the channel-count
+/// fields (plain `c` or packed `(c << 16) | flags`), the DMA word-count
+/// fields (`c * 16` for reduce_max, `c * 32` for reduce_sum/reduce_mean), and
+/// for reduce_mean the fp32 reciprocal scale word `1.0f / c`. The encoder
+/// verifies every differing word against the decoded c64/c512 pair and fails
+/// closed if the templates drift.
+Program genericReduceProgram(NormOperation operation, NormShape shape) {
+    const NormShape wide{{512, 1, 1}, {1, 1, 1}, 0x02u, true};
+    const NormShape narrow{{64, 1, 1}, {1, 1, 1}, 0x02u, true};
+    const auto *source = normTemplate(operation, wide);
+    const auto *other = normTemplate(operation, narrow);
+    if (!source || !other ||
+        source->taskCount != 1u || other->taskCount != 1u ||
+        source->textWords != other->textWords ||
+        source->programRecordCount != other->programRecordCount ||
+        source->constants != other->constants ||
+        source->constantBytes != other->constantBytes ||
+        source->scratchDescriptorWord != other->scratchDescriptorWord)
+        throw std::invalid_argument(
+            "H14 reduction lacks the matching decoded c64/c512 template pair");
+    const std::uint32_t wideChannels = wide.input.channels;
+    const std::uint32_t narrowChannels = narrow.input.channels;
+    const std::uint32_t channels = shape.input.channels;
+    const std::uint32_t wideInvScale =
+        fp32Bits(1.0f / static_cast<float>(wideChannels));
+    const std::uint32_t narrowInvScale =
+        fp32Bits(1.0f / static_cast<float>(narrowChannels));
+    std::vector<std::uint32_t> text(source->text,
+                                    source->text + source->textWords);
+    std::size_t patched = 0;
+    std::size_t scalePatched = 0;
+    for (std::size_t index = 0; index != text.size(); ++index) {
+        const std::uint32_t sourceWord = source->text[index];
+        const std::uint32_t otherWord = other->text[index];
+        if (sourceWord == otherWord || index == 5)
+            continue;
+        if (sourceWord == wideChannels && otherWord == narrowChannels) {
+            text[index] = channels;
+        } else if ((sourceWord >> 16) == wideChannels &&
+                   (otherWord >> 16) == narrowChannels &&
+                   (sourceWord & 0xffffu) == (otherWord & 0xffffu)) {
+            text[index] = (channels << 16) | (sourceWord & 0xffffu);
+        } else if (sourceWord == wideChannels * 16u &&
+                   otherWord == narrowChannels * 16u) {
+            text[index] = channels * 16u;
+        } else if (sourceWord == wideChannels * 32u &&
+                   otherWord == narrowChannels * 32u) {
+            text[index] = channels * 32u;
+        } else if (operation == NormOperation::ReduceMean &&
+                   sourceWord == wideInvScale &&
+                   otherWord == narrowInvScale) {
+            text[index] = fp32Bits(1.0f / static_cast<float>(channels));
+            ++scalePatched;
+        } else {
+            throw std::logic_error(
+                "H14 reduction stream drifted from its decoded shape fields");
+        }
+        ++patched;
+    }
+    if (!patched || text.size() <= 5)
+        throw std::logic_error("H14 reduction stream carries no shape fields");
+    if (operation == NormOperation::ReduceMean && scalePatched != 1u)
+        throw std::logic_error(
+            "H14 reduce_mean stream does not carry a unique reciprocal scale word");
+    text[5] = reduceDescriptorWord(operation, channels);
+    Program program = streamProgram(text.data(), text.size(), source->taskCount,
+                                    source->programRecordCount, text[5]);
+    program.constants = normConstants(source->constants, source->constantBytes);
+    program.scratchDescriptorWord = source->scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+} // namespace
+
 bool supportsNormParity(NormOperation operation, NormShape shape,
                         std::uint16_t epsilonBits) {
     if (operation == NormOperation::LayerNorm &&
         !isPositiveFiniteFp16(epsilonBits))
         return false;
-    return normTemplate(operation, shape);
+    return normTemplate(operation, shape) != nullptr ||
+           genericReduceShape(operation, shape);
 }
 
 Program encodeNormParity(NormOperation operation, NormShape shape,
                          std::uint16_t epsilonBits) {
     const auto *source = normTemplate(operation, shape);
-    if (!source)
+    if (!source) {
+        if (genericReduceShape(operation, shape))
+            return genericReduceProgram(operation, shape);
         throw std::invalid_argument(
             "H14 normalization geometry is outside the decoded parity envelope");
+    }
     if (operation == NormOperation::LayerNorm &&
         !isPositiveFiniteFp16(epsilonBits))
         throw std::invalid_argument(
