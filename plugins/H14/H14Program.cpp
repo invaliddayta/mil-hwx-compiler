@@ -501,6 +501,260 @@ std::pair<std::size_t, std::size_t> h14TaskSpan(
     throw std::invalid_argument("h14.chain-unrepresentable-edge: task index is out of range");
 }
 
+bool sameElementwiseShape(ElementwiseShape left, ElementwiseShape right) {
+    return left.channels == right.channels && left.height == right.height &&
+           left.width == right.width;
+}
+
+/// H14 PE L2 SRAM bank-conflict stride padding for elementwise row planes:
+/// channel stride `r514 = C * l2RowBytes` picks up +32 bytes on 1024-byte
+/// boundaries and +16 bytes on 512-byte odd half-boundaries, verified across
+/// every decoded H14 elementwise template (including C=64/96/200/300/768/16384).
+std::uint32_t peElementwiseBankPad(std::uint32_t channelBytes) {
+    const std::uint32_t rem = channelBytes % 0x400u;
+    if (rem == 0u) return 0x20u;
+    if (rem == 0x200u) return 0x10u;
+    return 0u;
+}
+
+std::uint32_t elementwiseL2RowBytes(std::uint32_t width) {
+    const std::uint32_t rowBytes = (width * 2u + 15u) & ~15u;
+    return rowBytes < 16u ? 16u : rowBytes;
+}
+
+/// Program descriptor unresolved word for 2D spatial H14 elementwise tasks
+/// (`H == W` in `{8, 16}`): `floor((2 * C * H * 64) * 3 / 102400)`, verified
+/// across all 36 decoded broadcast and 8 decoded spatial scalar templates.
+std::uint32_t spatialElementwiseDescriptorWord(std::uint32_t channels,
+                                               std::uint32_t height) {
+    const std::uint64_t total =
+        static_cast<std::uint64_t>(channels) * height * 128u;
+    return static_cast<std::uint32_t>((total * 3u) / 102400u);
+}
+
+void patchH14TaskRegister(std::vector<std::uint8_t> &stream, std::size_t offset,
+                          std::size_t bytes, std::uint32_t address,
+                          std::uint32_t value) {
+    const std::size_t regOffset =
+        h14RegisterOffset(stream, offset, bytes, address);
+    storeLE32(stream, regOffset, value);
+}
+
+/// Conservative single-tile PE L2 SRAM ceiling (528.5 KiB, strictly below
+/// Apple's decoded 1-task high-water mark of 0x93040 on 3x224x224).
+constexpr std::uint64_t maxSingleTilePeL2Bytes = 0x84200u;
+
+enum class H14BroadcastMode : std::uint8_t {
+    None,
+    Scalar111,
+    ChannelC11,
+    Spatial1HW,
+};
+
+H14BroadcastMode classifyH14Broadcast(ElementwiseShape shape,
+                                      ElementwiseShape operand) {
+    if (sameElementwiseShape(shape, operand)) return H14BroadcastMode::None;
+    if (operand.channels == 1 && operand.height == 1 && operand.width == 1)
+        return H14BroadcastMode::Scalar111;
+    if (operand.channels == shape.channels && operand.height == 1 &&
+        operand.width == 1)
+        return H14BroadcastMode::ChannelC11;
+    if (operand.channels == 1 && operand.height == shape.height &&
+        operand.width == shape.width)
+        return H14BroadcastMode::Spatial1HW;
+    return H14BroadcastMode::None;
+}
+
+const OracleTaskTemplate *genericH14BroadcastBinaryAnchor(
+    Generation generation, BinaryOperation operation, ElementwiseShape shape,
+    ElementwiseShape operand, H14BroadcastMode &modeOut) {
+    modeOut = H14BroadcastMode::None;
+    if (generation != Generation::H14) return nullptr;
+    if (operation != BinaryOperation::Add &&
+        operation != BinaryOperation::Multiply)
+        return nullptr;
+    if (shape.channels < 16 || shape.channels % 16) return nullptr;
+    if (!((shape.height == 8 && shape.width == 8) ||
+          (shape.height == 16 && shape.width == 16)))
+        return nullptr;
+    const auto mode = classifyH14Broadcast(shape, operand);
+    if (mode == H14BroadcastMode::None) return nullptr;
+
+    const std::uint64_t l2Row = elementwiseL2RowBytes(shape.width);
+    const std::uint64_t r514 = static_cast<std::uint64_t>(shape.channels) * l2Row;
+    if (r514 > maxSingleTilePeL2Bytes) return nullptr;
+    const std::uint64_t r510 =
+        r514 + peElementwiseBankPad(static_cast<std::uint32_t>(r514));
+    const std::uint64_t task0Sram =
+        mode == H14BroadcastMode::Scalar111
+            ? 0x10u
+            : (mode == H14BroadcastMode::ChannelC11
+                   ? static_cast<std::uint64_t>(shape.channels) * 16u
+                   : static_cast<std::uint64_t>(shape.height) * 32u);
+    const std::uint64_t r534 = r510 * shape.height + task0Sram;
+    if (r534 > maxSingleTilePeL2Bytes) return nullptr;
+
+    const ElementwiseShape anchorShape{64, shape.height, shape.width};
+    const ElementwiseShape anchorOperand =
+        mode == H14BroadcastMode::Scalar111
+            ? ElementwiseShape{1, 1, 1}
+            : (mode == H14BroadcastMode::ChannelC11
+                   ? ElementwiseShape{64, 1, 1}
+                   : ElementwiseShape{1, shape.height, shape.width});
+    const auto *anchor = elementwiseTemplate(
+        Generation::H14, ElementwiseKind::BinaryRuntime,
+        static_cast<std::uint8_t>(operation), anchorShape, anchorOperand);
+    if (!anchor || anchor->taskCount != 2) return nullptr;
+    modeOut = mode;
+    return anchor;
+}
+
+Program genericH14BroadcastBinaryProgram(const OracleTaskTemplate &anchor,
+                                         H14BroadcastMode mode,
+                                         ElementwiseShape shape,
+                                         ElementwiseShape operand) {
+    Program program = oracleProgram(anchor, 2);
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t l2Row = elementwiseL2RowBytes(shape.width);
+    const std::uint32_t r514 = c * l2Row;
+    const std::uint32_t r510 = r514 + peElementwiseBankPad(r514);
+    const std::uint32_t task0Sram =
+        mode == H14BroadcastMode::Scalar111
+            ? 0x10u
+            : (mode == H14BroadcastMode::ChannelC11 ? c * 16u
+                                                    : shape.height * 32u);
+    const std::uint32_t r534 = r510 * shape.height + task0Sram;
+
+    if (mode == H14BroadcastMode::ChannelC11) {
+        const std::uint32_t t0Udw = unaryDescriptorWord(Generation::H14, c);
+        storeLE32(program.taskStream, t0Off + 4, t0Udw);
+        patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+        patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+        patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x508, task0Sram);
+        patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x510, task0Sram);
+        patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x514, task0Sram);
+        patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x518, task0Sram);
+        patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x508, task0Sram);
+    }
+
+    const std::uint32_t t1Udw =
+        spatialElementwiseDescriptorWord(c, shape.height);
+    storeLE32(program.taskStream, t1Off + 4, t1Udw);
+    patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x00c, c);
+    patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x010, c);
+    patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x510, r510);
+    patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x514, r514);
+    patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x518, r514);
+    patchH14TaskRegister(program.taskStream, t1Off, t1Bytes, 0x534, r534);
+
+    program.unresolvedDescriptorWord = t1Udw;
+    program.inputs = {elementwiseTensor(5, shape), elementwiseTensor(6, operand)};
+    program.output = elementwiseTensor(4, shape);
+    return program;
+}
+
+const OracleTaskTemplate *genericH14SpatialBinaryScalarAnchor(
+    Generation generation, BinaryOperation operation, ElementwiseShape shape,
+    ElementwiseShape operand) {
+    if (generation != Generation::H14) return nullptr;
+    if (operation != BinaryOperation::Add &&
+        operation != BinaryOperation::Multiply)
+        return nullptr;
+    if (!sameElementwiseShape(shape, operand)) return nullptr;
+    if (shape.channels < 16 || shape.channels % 16) return nullptr;
+    if (!((shape.height == 8 && shape.width == 8) ||
+          (shape.height == 16 && shape.width == 16)))
+        return nullptr;
+
+    const std::uint64_t l2Row = elementwiseL2RowBytes(shape.width);
+    const std::uint64_t r514 = static_cast<std::uint64_t>(shape.channels) * l2Row;
+    if (r514 > maxSingleTilePeL2Bytes) return nullptr;
+    const std::uint64_t r510 =
+        r514 + peElementwiseBankPad(static_cast<std::uint32_t>(r514));
+    if (r510 * shape.height > maxSingleTilePeL2Bytes) return nullptr;
+
+    const ElementwiseShape anchorShape{64, shape.height, shape.width};
+    const auto *anchor = elementwiseTemplate(
+        Generation::H14, ElementwiseKind::BinaryScalar,
+        static_cast<std::uint8_t>(operation), anchorShape, anchorShape);
+    return (anchor && anchor->taskCount == 1) ? anchor : nullptr;
+}
+
+Program genericH14SpatialBinaryScalarProgram(const OracleTaskTemplate &anchor,
+                                             ElementwiseShape shape) {
+    Program program = oracleProgram(anchor, 1);
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t l2Row = elementwiseL2RowBytes(shape.width);
+    const std::uint32_t r514 = c * l2Row;
+    const std::uint32_t r510 = r514 + peElementwiseBankPad(r514);
+    const std::uint32_t r534 = r510 * shape.height;
+    const std::uint32_t udw = spatialElementwiseDescriptorWord(c, shape.height);
+
+    storeLE32(program.taskStream, t0Off + 4, udw);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x510, r510);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x514, r514);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x518, r514);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x534, r534);
+
+    program.unresolvedDescriptorWord = udw;
+    program.inputs = {elementwiseTensor(5, shape)};
+    program.output = elementwiseTensor(4, shape);
+    return program;
+}
+
+const OracleTaskTemplate *genericH14ChannelBinaryScalarAnchor(
+    Generation generation, BinaryOperation operation, ElementwiseShape shape,
+    ElementwiseShape operand) {
+    if (generation != Generation::H14) return nullptr;
+    if (operation == BinaryOperation::RealDivide) return nullptr;
+    if (!sameElementwiseShape(shape, operand)) return nullptr;
+    if (shape.height != 1 || shape.width != 1) return nullptr;
+    if (shape.channels < 16 || shape.channels % 16 || shape.channels > 16384)
+        return nullptr;
+
+    const ElementwiseShape anchorShape{512, 1, 1};
+    const auto *anchor = elementwiseTemplate(
+        Generation::H14, ElementwiseKind::BinaryScalar,
+        static_cast<std::uint8_t>(operation), anchorShape, anchorShape);
+    return (anchor && anchor->taskCount == 1) ? anchor : nullptr;
+}
+
+Program genericH14ChannelBinaryScalarProgram(const OracleTaskTemplate &anchor,
+                                             BinaryOperation operation,
+                                             ElementwiseShape shape) {
+    Program program = oracleProgram(anchor, 1);
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+
+    const std::uint32_t c = shape.channels;
+    const std::uint32_t r514 = c * 16u;
+    const bool usesPeBankPad = operation == BinaryOperation::Add ||
+                               operation == BinaryOperation::Multiply ||
+                               operation == BinaryOperation::Subtract;
+    const std::uint32_t r510 =
+        r514 + (usesPeBankPad ? peElementwiseBankPad(r514) : 0u);
+    const std::uint32_t udw = unaryDescriptorWord(Generation::H14, c);
+
+    storeLE32(program.taskStream, t0Off + 4, udw);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x510, r510);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x514, r514);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x518, r514);
+    patchH14TaskRegister(program.taskStream, t0Off, t0Bytes, 0x534, r510);
+
+    program.unresolvedDescriptorWord = udw;
+    program.inputs = {elementwiseTensor(5, shape)};
+    program.output = elementwiseTensor(4, shape);
+    return program;
+}
+
 void appendLE(std::vector<std::uint8_t> &bytes, std::uint64_t value,
               std::size_t width) {
     for (std::size_t index = 0; index != width; ++index)
@@ -597,9 +851,19 @@ bool supportsElementwise(Generation generation, BinaryOperation operation,
                          bool scalarConstant) {
     const auto kind = scalarConstant ? ElementwiseKind::BinaryScalar
                                      : ElementwiseKind::BinaryRuntime;
-    return elementwiseTemplate(generation, kind,
-                               static_cast<std::uint8_t>(operation), shape,
-                               operand);
+    if (elementwiseTemplate(generation, kind,
+                            static_cast<std::uint8_t>(operation), shape,
+                            operand))
+        return true;
+    if (scalarConstant) {
+        return genericH14SpatialBinaryScalarAnchor(generation, operation, shape,
+                                                   operand) != nullptr ||
+               genericH14ChannelBinaryScalarAnchor(generation, operation, shape,
+                                                   operand) != nullptr;
+    }
+    H14BroadcastMode mode = H14BroadcastMode::None;
+    return genericH14BroadcastBinaryAnchor(generation, operation, shape, operand,
+                                           mode) != nullptr;
 }
 
 bool supportsElementwise(Generation generation, UnaryOperation operation,
@@ -614,17 +878,32 @@ bool supportsElementwise(Generation generation, UnaryOperation operation,
 Program encodeElementwise(Generation generation, BinaryOperation operation,
                           ElementwiseShape shape, ElementwiseShape operand,
                           bool scalarConstant, std::uint16_t scalarBits) {
-    const auto kind = scalarConstant ? ElementwiseKind::BinaryScalar
-                                     : ElementwiseKind::BinaryRuntime;
-    const auto *source = elementwiseTemplate(
-        generation, kind, static_cast<std::uint8_t>(operation), shape, operand);
-    if (!source)
-        throw std::invalid_argument(std::string(generationName(generation)) +
-            " binary operation is outside the decoded parity envelope");
     if (scalarConstant && scalarBits != 0x3800)
         throw std::invalid_argument(std::string(generationName(generation)) +
             " scalar operation requires the decoded fp16 0.5 operand");
-    return oracleProgram(*source, scalarConstant ? 1 : 2);
+    const auto kind = scalarConstant ? ElementwiseKind::BinaryScalar
+                                     : ElementwiseKind::BinaryRuntime;
+    if (const auto *source = elementwiseTemplate(
+            generation, kind, static_cast<std::uint8_t>(operation), shape,
+            operand))
+        return oracleProgram(*source, scalarConstant ? 1 : 2);
+    if (scalarConstant) {
+        if (const auto *anchor = genericH14SpatialBinaryScalarAnchor(
+                generation, operation, shape, operand))
+            return genericH14SpatialBinaryScalarProgram(*anchor, shape);
+        if (const auto *anchor = genericH14ChannelBinaryScalarAnchor(
+                generation, operation, shape, operand))
+            return genericH14ChannelBinaryScalarProgram(*anchor, operation,
+                                                        shape);
+    } else {
+        H14BroadcastMode mode = H14BroadcastMode::None;
+        if (const auto *anchor = genericH14BroadcastBinaryAnchor(
+                generation, operation, shape, operand, mode))
+            return genericH14BroadcastBinaryProgram(*anchor, mode, shape,
+                                                    operand);
+    }
+    throw std::invalid_argument(std::string(generationName(generation)) +
+        " binary operation is outside the decoded parity envelope");
 }
 
 Program encodeElementwise(Generation generation, UnaryOperation operation,
