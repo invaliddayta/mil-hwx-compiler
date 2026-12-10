@@ -119,8 +119,10 @@ def check_refusals(root, name_cases):
     cases = {
         "binary_add_1x65x1x1": mint_oracles.binary_runtime(
             "add", (1, 65, 1, 1))["mil"],
-        "unary_sigmoid_c128": unary("sigmoid", 128),
-        "unary_elu_c128": mint_oracles.unary("elu", 128)["mil"],
+        "unary_sigmoid_c100": unary("sigmoid", 100),
+        "unary_elu_c100": mint_oracles.unary("elu", 100)["mil"],
+        "unary_sigmoid_c65536": unary("sigmoid", 65536),
+        "unary_softplus_c128": unary("softplus", 128),
         "binary_mul_c64_scalar_quarter": scalar("mul", 64, "0x1p-2"),
         "binary_pow_1x64x1x1": mint_oracles.binary_runtime(
             "pow", (1, 64, 1, 1))["mil"],

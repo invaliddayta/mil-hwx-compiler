@@ -344,32 +344,48 @@ std::uint32_t unaryDescriptorWord(Generation generation,
     return channels * numerator / 2048;
 }
 
-/// Generic relu covers every {c,1,1} surface with a channel count divisible
-/// by 16 by reusing the decoded c512 stream.
-bool genericReluShape(Generation generation, ElementwiseShape shape) {
-    if (!shape.channels || shape.channels % 16 || shape.height != 1 ||
-        shape.width != 1)
-        return false;
-    const auto unary = static_cast<std::uint8_t>(UnaryOperation::Relu);
-    const ElementwiseShape wide{512, 1, 1};
-    return elementwiseTemplate(generation, ElementwiseKind::Unary, unary, wide,
-                               wide) != nullptr;
-}
+/// Generic unary covers every {c,1,1} surface with a positive 16-aligned
+/// channel count fitting in the 16-bit channel register (c <= 65520) for any
+/// single-task unary operation backed by a matching decoded c64/c512 pair.
+constexpr std::uint32_t maxGenericUnaryChannels = 65520;
 
-/// The two decoded relu streams (c64, c512) differ only at the channel
-/// fields, the surface word-count fields (c * 16 words; the low six bits
-/// are flags, not size), and the descriptor word. The encoder rewrites
-/// exactly those fields and refuses to guess if the templates drift.
-Program genericReluProgram(Generation generation, ElementwiseShape shape) {
-    const auto unary = static_cast<std::uint8_t>(UnaryOperation::Relu);
+bool genericUnaryShape(Generation generation, UnaryOperation operation,
+                       ElementwiseShape shape) {
+    if (!shape.channels || shape.channels > maxGenericUnaryChannels ||
+        shape.channels % 16 || shape.height != 1 || shape.width != 1)
+        return false;
+    const auto unary = static_cast<std::uint8_t>(operation);
     const ElementwiseShape wide{512, 1, 1}, narrow{64, 1, 1};
     const auto *source = elementwiseTemplate(generation, ElementwiseKind::Unary,
                                              unary, wide, wide);
     const auto *other = elementwiseTemplate(generation, ElementwiseKind::Unary,
                                             unary, narrow, narrow);
-    if (!source || !other || source->textWords != other->textWords)
+    return source && other && source->taskCount == 1 && other->taskCount == 1 &&
+           source->textWords == other->textWords &&
+           source->programRecordCount == other->programRecordCount &&
+           source->constantBytes == other->constantBytes &&
+           source->kernelBytes == other->kernelBytes;
+}
+
+/// Decoded single-task unary pairs (c64, c512) differ only at the channel
+/// fields, the surface word-count fields (c * 16 words; the low six bits
+/// are flags, not size), and the descriptor word. The encoder rewrites
+/// exactly those fields and refuses to guess if the templates drift.
+Program genericUnaryProgram(Generation generation, UnaryOperation operation,
+                            ElementwiseShape shape) {
+    const auto unary = static_cast<std::uint8_t>(operation);
+    const ElementwiseShape wide{512, 1, 1}, narrow{64, 1, 1};
+    const auto *source = elementwiseTemplate(generation, ElementwiseKind::Unary,
+                                             unary, wide, wide);
+    const auto *other = elementwiseTemplate(generation, ElementwiseKind::Unary,
+                                            unary, narrow, narrow);
+    if (!source || !other || source->taskCount != 1 || other->taskCount != 1 ||
+        source->textWords != other->textWords ||
+        source->programRecordCount != other->programRecordCount ||
+        source->constantBytes != other->constantBytes ||
+        source->kernelBytes != other->kernelBytes)
         throw std::invalid_argument(std::string(generationName(generation)) +
-            " relu lacks the decoded c64/c512 pair");
+            " unary lacks a matching single-task c64/c512 pair");
     std::vector<std::uint32_t> text(source->text,
                                     source->text + source->textWords);
     std::size_t patched = 0;
@@ -380,20 +396,23 @@ Program genericReluProgram(Generation generation, ElementwiseShape shape) {
             other->text[index] == narrow.channels)
             text[index] = shape.channels;
         else if ((source->text[index] & ~0x3fu) == wide.channels * 16 &&
-                 (other->text[index] & ~0x3fu) == narrow.channels * 16)
+                 (other->text[index] & ~0x3fu) == narrow.channels * 16 &&
+                 (source->text[index] & 0x3fu) == (other->text[index] & 0x3fu))
             text[index] = shape.channels * 16 | (source->text[index] & 0x3fu);
         else
             throw std::logic_error(
-                "relu stream drifted from its decoded shape fields");
+                "unary stream drifted from its decoded shape fields");
         ++patched;
     }
     if (!patched || text.size() <= 5)
-        throw std::logic_error("relu stream carries no shape fields");
+        throw std::logic_error("unary stream carries no shape fields");
     text[5] = unaryDescriptorWord(generation, shape.channels);
     Program program = streamProgram(text.data(), text.size(), source->taskCount,
                                     source->programRecordCount, text[5]);
     program.constants = runBytes(source->constants, source->constantRuns,
                                  source->constantBytes);
+    program.kernelTable = runBytes(source->kernel, source->kernelRuns,
+                                   source->kernelBytes);
     program.inputs = {elementwiseTensor(5, shape)};
     program.output = elementwiseTensor(4, shape);
     return program;
@@ -607,8 +626,7 @@ bool supportsElementwise(Generation generation, UnaryOperation operation,
     if (elementwiseTemplate(generation, ElementwiseKind::Unary,
                             static_cast<std::uint8_t>(operation), shape, shape))
         return true;
-    return operation == UnaryOperation::Relu &&
-           genericReluShape(generation, shape);
+    return genericUnaryShape(generation, operation, shape);
 }
 
 Program encodeElementwise(Generation generation, BinaryOperation operation,
@@ -633,9 +651,8 @@ Program encodeElementwise(Generation generation, UnaryOperation operation,
         generation, ElementwiseKind::Unary, static_cast<std::uint8_t>(operation),
         shape, shape);
     if (!source) {
-        if (operation == UnaryOperation::Relu &&
-            genericReluShape(generation, shape))
-            return genericReluProgram(generation, shape);
+        if (genericUnaryShape(generation, operation, shape))
+            return genericUnaryProgram(generation, operation, shape);
         throw std::invalid_argument(std::string(generationName(generation)) +
             " unary operation is outside the decoded parity envelope");
     }
