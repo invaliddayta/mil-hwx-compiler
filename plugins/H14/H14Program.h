@@ -197,6 +197,30 @@ void fuseConvPostOperation(Program &program, PostOperation operation);
 /// word moves. Throws unless the compute task is the decoded no-post-op form.
 void fuseMatmulPostOperation(Program &program, PostOperation operation);
 
+/// The 128-byte lookup table a decoded H14 unary epilogue applies,
+/// byte-identical to the standalone unary program's constant section. Every
+/// decoded shape of one operation shares the same table. Returns an empty
+/// vector for the operations whose decoded constant section is not a lookup
+/// table (abs, relu, softplus).
+std::vector<std::uint8_t> unaryLutTable(UnaryOperation operation);
+
+/// Fuses a lookup-table unary epilogue into the two-task Apple matvec form.
+/// Verified byte-exact against the `chain_pair_mm_silu` and
+/// `chain_pair_mm_gelu` oracles: the compute task's NE word `0xd04` gains
+/// the lookup-table bit `0x00020000`, the fifteen kernel-DMA lane offsets
+/// at `0x195c`-`0x1994` grow by lane*128, the sixteen lane sizes at
+/// `0x1998`-`0x19d4` grow by 128, and the constant section becomes sixteen
+/// `[128-byte table][lane weights]` segments. `table` is the 128-byte table
+/// `unaryLutTable` returns.
+void fuseMatmulLutPostOperation(Program &program, const std::uint8_t *table);
+
+/// Fuses the scalar output multiply into the two-task Apple matvec form.
+/// Verified byte-exact against the `chain_pair_mm_mul` oracle: the compute
+/// task's NE word `0xd10` carries the fp16 multiplier verbatim (the oracle
+/// records 0.125 as `0x00003000`) and no other word moves. Throws unless
+/// the word is the decoded 1.0 default `0x00003c00`.
+void fuseMatmulOutputScale(Program &program, std::uint16_t scaleBits);
+
 /// Composes already-routed programs. A single program composes unchanged;
 /// a multi-program list is refused: relinking standalone task streams keeps
 /// every task's own surface routing, and the decoded corpus wires task DMA

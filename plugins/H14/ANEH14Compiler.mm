@@ -510,6 +510,55 @@ static BOOL geluEncoding(NSString *mode, ane::h14::UnaryOperation *encoding) {
     return YES;
 }
 
+/// Matches the final chain operation a decoded matmul epilogue folds into
+/// the producer's compute task: relu, a lookup-table unary (its argument
+/// contract is the standalone parity contract, so elu/leaky_relu/rsqrt keep
+/// their decoded alpha and epsilon values), or a multiply by an fp16 scalar
+/// constant, which the `0xd10` output-scale word carries verbatim. `unary`
+/// returns the decoded table operation for a lookup-table consumer and
+/// `scaleBits` the fp16 multiplier for a scalar multiply.
+static BOOL chainEpilogue(ANEGraphOperation *operation,
+                          ane::h14::UnaryOperation *unary,
+                          uint16_t *scaleBits) {
+    NSString *name = operation.operationName;
+    if ([name isEqualToString:@"relu"])
+        return operation.arguments.count == 1 && operation.operands[@"x"].value;
+    if ([name isEqualToString:@"mul"]) {
+        ANEGraphValue *x = operation.operands[@"x"].value;
+        ANEGraphValue *y = operation.operands[@"y"].value;
+        if (operation.arguments.count != 2 || !x || !y ||
+            constantValue(x) == constantValue(y))
+            return NO;
+        ANEGraphValue *constant = constantValue(x) ? x : y;
+        if (constant.type.kind != ANEValueTypeKindScalar ||
+            constant.type.elementType != ANEElementTypeFP16 ||
+            constant.producer.arguments.count ||
+            !fp16Scalar(constant.producer.attributes[@"val"], scaleBits))
+            return NO;
+        return YES;
+    }
+    ane::h14::UnaryOperation encoding;
+    if (!unaryEncoding(name, &encoding)) return NO;
+    BOOL leaky = [name isEqualToString:@"leaky_relu"];
+    BOOL elu = [name isEqualToString:@"elu"];
+    BOOL gelu = [name isEqualToString:@"gelu"];
+    BOOL rsqrt = [name isEqualToString:@"rsqrt"];
+    float epsilon = 0.0f, alpha = 0.0f;
+    if (operation.arguments.count != (leaky || elu || gelu || rsqrt ? 2u : 1u) ||
+        (leaky && (!fp32Attribute(operation.arguments[@"alpha"], &alpha) ||
+                   fp16Bits(alpha) != 0x3000)) ||
+        (elu && (!fp32Attribute(operation.arguments[@"alpha"], &alpha) ||
+                 fp16Bits(alpha) != 0x3c00)) ||
+        (gelu && !geluEncoding(stringArgument(operation.arguments[@"mode"]),
+                               &encoding)) ||
+        (rsqrt && (!fp32Attribute(operation.arguments[@"epsilon"], &epsilon) ||
+                   epsilon != 1e-6f)))
+        return NO;
+    if (ane::h14::unaryLutTable(encoding).empty()) return NO;
+    *unary = encoding;
+    return YES;
+}
+
 /// The decoded shapes a tensor may lower through: its literal NCHW geometry
 /// when spatial, and its channel-flattened form, which shares the physical
 /// 64-byte row layout the pipeline packs logical tensors into.
@@ -1418,12 +1467,16 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         ANEGraphOperation *first = sourceOperations[0];
         if (sourceOperations.count != 2)
             return reject(diagnostics,
-                @"h14.chain-unrepresentable-edge: composed scheduling supports exactly one producer followed by relu",
+                @"h14.chain-unrepresentable-edge: composed scheduling supports exactly one producer followed by a decoded epilogue",
                 sourceOperations[0], @"h14.chain-unrepresentable-edge");
-        if (![lastOperation.operationName isEqualToString:@"relu"])
-            return reject(diagnostics,
-                @"h14.chain-unrepresentable-edge: only a final relu has a decoded single-kernel fusion",
-                lastOperation, @"h14.chain-unrepresentable-edge");
+        {
+            ane::h14::UnaryOperation epilogueUnary;
+            uint16_t epilogueScale;
+            if (!chainEpilogue(lastOperation, &epilogueUnary, &epilogueScale))
+                return reject(diagnostics,
+                    @"h14.chain-unrepresentable-edge: only a final relu, lookup-table unary, or scalar multiply has a decoded single-kernel fusion",
+                    lastOperation, @"h14.chain-unrepresentable-edge");
+        }
         for (ANEGraphValue *input in function.inputs) {
             BOOL firstUse = NO;
             for (ANEGraphArgument *operand in first.operands.allValues)
@@ -1505,17 +1558,38 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     for (ANEGraphOperation *operation in expChain ? @[] : sourceOperations) {
         NSString *name = operation.operationName;
         if (chainSchedule && operation == lastOperation) {
-            ANEGraphValue *value = operation.operands[@"x"].value;
-            if (operation.arguments.count != 1 || !value ||
-                !tensor(operation.results[0], value.type.shape))
+            ane::h14::UnaryOperation epilogueUnary;
+            uint16_t epilogueScale = 0;
+            if (!chainEpilogue(operation, &epilogueUnary, &epilogueScale))
                 return reject(diagnostics,
-                    @"h14.chain-unrepresentable-edge: final relu must take one x argument and preserve its fp16 tensor shape",
+                    @"h14.chain-unrepresentable-edge: final operation is not a decoded epilogue consumer",
                     operation, @"h14.chain-unrepresentable-edge");
-            [chainOpRecords addObject:@{
+            NSMutableArray<NSDictionary *> *operandNames = [NSMutableArray array];
+            for (NSString *key in operation.operands) {
+                ANEGraphValue *value = operation.operands[key].value;
+                if (!value)
+                    return reject(diagnostics,
+                        @"h14.chain-unrepresentable-edge: epilogue operands must be tensor values",
+                        operation, @"h14.chain-unrepresentable-edge");
+                if (!constantValue(value)) {
+                    if (!tensor(operation.results[0], value.type.shape))
+                        return reject(diagnostics,
+                            @"h14.chain-unrepresentable-edge: epilogue must preserve its fp16 tensor shape",
+                            operation, @"h14.chain-unrepresentable-edge");
+                    [operandNames addObject:@{@"name": value.name}];
+                }
+            }
+            NSMutableDictionary *epilogueRecord = [@{
                 @"result": operation.results[0].name,
                 @"operation": operation.operationName,
-                @"inputs": @[@{@"name": value.name}],
-            }];
+                @"inputs": operandNames,
+            } mutableCopy];
+            if ([operation.operationName isEqualToString:@"mul"])
+                epilogueRecord[@"scaleBits"] = @(epilogueScale);
+            else if (![operation.operationName isEqualToString:@"relu"])
+                epilogueRecord[@"unaryOperation"] =
+                    @(static_cast<std::uint8_t>(epilogueUnary));
+            [chainOpRecords addObject:epilogueRecord];
             tensors[operation.results[0].name] = @{
                 @"shape": operation.results[0].type.shape,
                 @"logicalBytes": @(logicalBytes(operation.results[0])),
@@ -1724,24 +1798,43 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                     return reject(diagnostics,
                         @"h14.chain-unrepresentable-edge: composed scheduling covers a linear producer-consumer path, and this operation does not consume the previous operation's result",
                         lastOperation, @"h14.chain-unrepresentable-edge");
-                if (![consumer[@"operation"] isEqualToString:@"relu"])
-                    return reject(diagnostics,
-                        @"h14.chain-unrepresentable-edge: no decoded fusion folds this operation into its producer; Apple's own chains keep such intermediates L2-resident through chaining words with no resolved formula",
-                        lastOperation, @"h14.chain-unrepresentable-edge");
                 const NSString *encoder = producer[@"encoder"];
-                if ([encoder isEqualToString:@"apple-parity-matvec"])
-                    ane::h14::fuseMatmulPostOperation(chainPrograms[0],
-                        ane::h14::PostOperation::Relu);
-                else if ([encoder isEqualToString:@"apple-parity-conv"])
-                    ane::h14::fuseConvPostOperation(chainPrograms[0],
-                        ane::h14::PostOperation::Relu);
-                else if ([encoder isEqualToString:@"h14-oracle-parity"])
-                    ane::h14::fuseElementwisePostOperation(chainPrograms[0],
-                        ane::h14::PostOperation::Relu);
-                else
-                    return reject(diagnostics,
-                        @"h14.chain-unrepresentable-edge: this producer encoding carries no decoded post-operation field",
-                        lastOperation, @"h14.chain-unrepresentable-edge");
+                NSString *consumerName = consumer[@"operation"];
+                if ([consumerName isEqualToString:@"relu"]) {
+                    if ([encoder isEqualToString:@"apple-parity-matvec"])
+                        ane::h14::fuseMatmulPostOperation(chainPrograms[0],
+                            ane::h14::PostOperation::Relu);
+                    else if ([encoder isEqualToString:@"apple-parity-conv"])
+                        ane::h14::fuseConvPostOperation(chainPrograms[0],
+                            ane::h14::PostOperation::Relu);
+                    else if ([encoder isEqualToString:@"h14-oracle-parity"])
+                        ane::h14::fuseElementwisePostOperation(chainPrograms[0],
+                            ane::h14::PostOperation::Relu);
+                    else
+                        return reject(diagnostics,
+                            @"h14.chain-unrepresentable-edge: this producer encoding carries no decoded post-operation field",
+                            lastOperation, @"h14.chain-unrepresentable-edge");
+                } else {
+                    if (![encoder isEqualToString:@"apple-parity-matvec"])
+                        return reject(diagnostics,
+                            @"h14.chain-unrepresentable-edge: only the matvec producer carries a decoded lookup-table or output-scale epilogue",
+                            lastOperation, @"h14.chain-unrepresentable-edge");
+                    if (consumer[@"scaleBits"])
+                        ane::h14::fuseMatmulOutputScale(chainPrograms[0],
+                            [consumer[@"scaleBits"] unsignedShortValue]);
+                    else {
+                        const std::vector<std::uint8_t> table =
+                            ane::h14::unaryLutTable(
+                                static_cast<ane::h14::UnaryOperation>(
+                                    [consumer[@"unaryOperation"] unsignedCharValue]));
+                        if (table.empty())
+                            return reject(diagnostics,
+                                @"h14.chain-unrepresentable-edge: this unary operation carries no decoded lookup table",
+                                lastOperation, @"h14.chain-unrepresentable-edge");
+                        ane::h14::fuseMatmulLutPostOperation(chainPrograms[0],
+                            table.data());
+                    }
+                }
                 [fusedConsumers addObject:consumer[@"result"]];
             }
             combined = ane::h14::composePrograms(chainPrograms);

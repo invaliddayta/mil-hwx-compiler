@@ -1232,5 +1232,92 @@ void fuseMatmulPostOperation(Program &program, PostOperation operation) {
     storeLE32(program.taskStream, word, value | 0x00010000u);
 }
 
+/// Bytes of the lookup table a decoded unary epilogue stores at the head of
+/// every kernel-DMA lane: 64 fp16 grid values.
+constexpr std::size_t lutTableBytes = 128;
+/// Kernel-DMA lanes the decoded matvec compute task splits the constant
+/// section across: lane offsets at register 0x1958 + lane*4 (lane 0 is the
+/// zero origin and carries no word), lane sizes at 0x1998 + lane*4.
+constexpr std::size_t matvecLaneCount = 16;
+
+std::vector<std::uint8_t> unaryLutTable(UnaryOperation operation) {
+    for (const auto &candidate : kH14ElementwiseTasks) {
+        if (candidate.kind != ElementwiseKind::Unary ||
+            candidate.operation != static_cast<std::uint8_t>(operation) ||
+            candidate.constantBytes != lutTableBytes || !candidate.constants)
+            continue;
+        return runBytes(candidate.constants, candidate.constantRuns,
+                        candidate.constantBytes);
+    }
+    return {};
+}
+
+void fuseMatmulLutPostOperation(Program &program, const std::uint8_t *table) {
+    if (program.taskCount != 2)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: matmul post-operation fusion is "
+            "decoded only for the two-task parity form");
+    const auto span = h14TaskSpan(program.taskStream, 1);
+    if (!program.constants.size() ||
+        program.constants.size() % matvecLaneCount)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: matmul constant section is not "
+            "the decoded per-lane weight form");
+    const std::size_t laneBytes = program.constants.size() / matvecLaneCount;
+    for (std::size_t lane = 0; lane != matvecLaneCount; ++lane) {
+        const auto sizeWord = h14RegisterOffset(
+            program.taskStream, span.first, span.second, 0x1998 + lane * 4);
+        if (loadLE32(program.taskStream, sizeWord) != laneBytes)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: kernel-DMA lane sizes are "
+                "not the decoded uniform form");
+        if (lane) {
+            const auto offsetWord = h14RegisterOffset(
+                program.taskStream, span.first, span.second,
+                0x1958 + lane * 4);
+            if (loadLE32(program.taskStream, offsetWord) != lane * laneBytes)
+                throw std::invalid_argument(
+                    "h14.chain-unrepresentable-edge: kernel-DMA lane offsets "
+                    "are not the decoded contiguous form");
+            storeLE32(program.taskStream, offsetWord,
+                      lane * (laneBytes + lutTableBytes));
+        }
+        storeLE32(program.taskStream, sizeWord, laneBytes + lutTableBytes);
+    }
+    const auto word = h14RegisterOffset(program.taskStream, span.first,
+                                        span.second, 0xd04);
+    const auto value = loadLE32(program.taskStream, word);
+    if (value != 0x00101c00)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: matmul compute task is not the "
+            "decoded no-post-operation form 0x00101c00");
+    storeLE32(program.taskStream, word, value | 0x00020000u);
+    std::vector<std::uint8_t> constants;
+    constants.reserve(program.constants.size() +
+                      matvecLaneCount * lutTableBytes);
+    for (std::size_t lane = 0; lane != matvecLaneCount; ++lane) {
+        constants.insert(constants.end(), table, table + lutTableBytes);
+        constants.insert(constants.end(),
+            program.constants.begin() + lane * laneBytes,
+            program.constants.begin() + (lane + 1) * laneBytes);
+    }
+    program.constants = std::move(constants);
+}
+
+void fuseMatmulOutputScale(Program &program, std::uint16_t scaleBits) {
+    if (program.taskCount != 2)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: matmul post-operation fusion is "
+            "decoded only for the two-task parity form");
+    const auto span = h14TaskSpan(program.taskStream, 1);
+    const auto word = h14RegisterOffset(program.taskStream, span.first,
+                                        span.second, 0xd10);
+    if (loadLE32(program.taskStream, word) != 0x00003c00)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: matmul compute task is not the "
+            "decoded fp16 1.0 output-scale form");
+    storeLE32(program.taskStream, word, scaleBits);
+}
+
 
 } // namespace ane::h14

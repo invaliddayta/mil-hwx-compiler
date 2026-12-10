@@ -368,13 +368,29 @@ def conv_oracles():
 
 
 def check_chain_package(root):
+    def lut_diffs():
+        diffs = {(1, "0x00d04"): ("0x00101c00", "0x00121c00")}
+        for lane in range(1, 16):
+            diffs[(1, f"0x{0x1958 + lane * 4:05x}")] = (
+                f"0x{lane * 8192:08x}", f"0x{lane * (8192 + 128):08x}")
+        for lane in range(16):
+            diffs[(1, f"0x{0x1998 + lane * 4:05x}")] = (
+                "0x00002000", "0x00002080")
+        return diffs
+
     cases = (
-        ("chain_add_relu_c512", "binary_add_1x512x1x1", 0, "0x00900",
-         ("0x00080000", "0x00080020")),
-        ("chain_pair_mm_relu_d256_s64", "chain_base_matmul_d256_s64", 1,
-         "0x00d04", ("0x00101c00", "0x00111c00")),
+        ("chain_add_relu_c512", "binary_add_1x512x1x1", "0x00900",
+         {(0, "0x00900"): ("0x00080000", "0x00080020")}),
+        ("chain_pair_mm_relu_d256_s64", "chain_base_matmul_d256_s64",
+         "0x00d04", {(1, "0x00d04"): ("0x00101c00", "0x00111c00")}),
+        ("chain_pair_mm_mul_d256_s64", "chain_base_matmul_d256_s64",
+         "0x00d04", {(1, "0x00d10"): ("0x00003c00", "0x00003000")}),
+        ("chain_pair_mm_silu_d256_s64", "chain_base_matmul_d256_s64",
+         "0x00d04", lut_diffs()),
+        ("chain_pair_mm_gelu_d256_s64", "chain_base_matmul_d256_s64",
+         "0x00d04", lut_diffs()),
     )
-    for fused_name, base_name, task_index, address, expected_delta in cases:
+    for fused_name, base_name, post_address, expected_diff in cases:
         fused_oracle = json.loads((ROOT / "research/oracles/h14" /
                                    f"{fused_name}.json").read_text())
         base_oracle = json.loads((ROOT / "research/oracles/h14" /
@@ -403,18 +419,20 @@ def check_chain_package(root):
             {fused_oracle["parameters"]["operations"][0]}
         assert manifest["scratch"] == {"bytes": 0, "regions": {}}
         payload = (output / program["file"]).read_bytes()
-        tasks, _, _, header = anec_contents(payload)
+        tasks, constants, _, header = anec_contents(payload)
         assert len(tasks) == header["task_count"] == program["taskDescriptors"]
         assert_tasks(tasks, fused_oracle)
+        assert_constants(constants, fused_oracle)
         decoded = [decode_task(task, "h14") for task in tasks]
         differences = {}
         for index, (base, fused) in enumerate(zip(
                 base_oracle["task_descriptors"], decoded)):
             for word, values in task_word_differences(base, fused).items():
                 differences[(index, word)] = values
-        assert differences == {(task_index, address): expected_delta}
+        assert differences == expected_diff
 
-        activation = int(descriptor_words(decoded[task_index])[address], 16)
+        activation = int(
+            descriptor_words(decoded[-1]).get(post_address, "0"), 16)
         if fused_name == "chain_add_relu_c512":
             samples = ((-2.0, 0.5), (1.0, -0.25), (2.0, 3.0))
             actual = [fp16(max(fp16(a + b), 0.0)) if activation & 0x20
@@ -451,13 +469,51 @@ def check_chain_package(root):
             assert rejected.returncode > 0, rejected.stdout + rejected.stderr
             assert "h14.chain-unrepresentable-edge" in rejected.stdout + rejected.stderr
         else:
-            assert not (int(descriptor_words(decoded[0]).get(address, "0"), 16)
-                        & 0x00010000)
+            task_words = descriptor_words(decoded[1])
+            assert not (int(descriptor_words(decoded[0]).get(
+                post_address, "0"), 16) & 0x00010000)
             row = [-1.0] * 128 + [1.0] * 128
             accumulation = sum(value * fp16(0.25) for value in row)
-            actual = (fp16(max(accumulation, 0.0))
-                      if activation & 0x00010000 else fp16(accumulation))
-            assert actual == 0.0
+            if fused_name == "chain_pair_mm_mul_d256_s64":
+                # The output-scale word carries the fp16 multiplier verbatim.
+                assert task_words["0x00d10"] == "0x00003000"
+                assert fp16(accumulation * fp16(0.125)) == fp16(0.0)
+            else:
+                actual = (fp16(max(accumulation, 0.0))
+                          if activation & 0x00010000 else fp16(accumulation))
+                assert actual == 0.0
+    # Refusals: an elementwise producer carries no decoded LUT epilogue
+    # field, a multiply by a second runtime operand is not the scalar
+    # scale, and abs has no decoded lookup table.
+    silu_oracle = json.loads((ROOT / "research/oracles/h14" /
+                              "chain_pair_mm_silu_d256_s64.json").read_text())
+    add_relu_oracle = json.loads((ROOT / "research/oracles/h14" /
+                                "chain_add_relu_c512.json").read_text())
+    refusal_root = root / "chain-refusals"
+    refusal_root.mkdir()
+    write_weights(silu_oracle, refusal_root)
+    model = refusal_root / "model.mil"
+    for label, oracle, old, new in (
+        ("elementwise-producer", add_relu_oracle,
+         "relu(x = added)", "silu(x = added)"),
+        ("runtime-mul", silu_oracle,
+         "silu(x = m2)", "mul(x = m2, y = m2)"),
+        ("no-table", silu_oracle,
+         "silu(x = m2)", "abs(x = m2)"),
+    ):
+        mil = oracle["mil"].replace(old, new)
+        assert mil != oracle["mil"], label
+        model.write_text(mil)
+        rejected = subprocess.run(
+            [str(COMPILER), "--mil", str(model), "--model-root",
+             str(refusal_root), "--target", "H14", "--schedule", "chain",
+             "--output", str(refusal_root / label)],
+            capture_output=True, text=True,
+            timeout=scaled_timeout(60), check=False)
+        assert rejected.returncode > 0, \
+            f"{label}: {rejected.stdout}{rejected.stderr}"
+        assert "h14.chain-unrepresentable-edge" in \
+            rejected.stdout + rejected.stderr, label
 
 
 def exp_chain_oracles():
