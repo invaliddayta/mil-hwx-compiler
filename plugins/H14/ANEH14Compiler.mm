@@ -1134,9 +1134,9 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         const char *forced = std::getenv("MIL_HWXC_H18G_MATVEC_N");
         if (forced) {
             ndim = (NSUInteger)strtoul(forced, nullptr, 10);
-            if (ndim % tileColumns || ndim > 1024 || columns % ndim)
+            if (ndim % tileColumns || ndim > 4096 || columns % ndim)
                 return reject(diagnostics, [NSString stringWithFormat:
-                    @"MIL_HWXC_H18G_MATVEC_N=%s must be a multiple of 16 <= 1024 that tiles the %lu output columns",
+                    @"MIL_HWXC_H18G_MATVEC_N=%s must be a multiple of 16 <= 4096 that tiles the %lu output columns",
                     forced, (unsigned long)columns], op, @"h18g.unsupported-program");
         } else {
             static const NSUInteger candidates[] = {1024, 512, 256};

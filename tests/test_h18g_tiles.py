@@ -92,9 +92,9 @@ def until_weights(pack, kdim=W, ndim=W):
 
 
 def input_surface(pack):
-    # The input surface keeps one fp16 on every 64-byte row pitch.
+    # The input surface embeds the fp16 vector dense at its base.
     offset = struct.unpack_from("<I", pack, 0x20 + 7 * 0x20 + 16)[0]
-    return struct.unpack_from("<8192e", pack, offset)[::32]
+    return struct.unpack_from("<256e", pack, offset)
 
 
 def main():
@@ -194,19 +194,49 @@ def main():
             want = [source[(tile * 64 + n) * 1024 + k]
                     for k in range(1024) for n in range(64)]
             assert slab == want, (i, "k1024_n64 slab mismatch")
-            # task stream: K=1024 long task0, 100-word small-N task1 with the
-            # three-register ne descriptor and the zeroed kernel-size field.
+            # task stream: K=1024 long task0 (184B, padded to the 16-byte
+            # task boundary), 100-word small-N task1 with the three-register
+            # ne descriptor and the zeroed kernel-size field.
             _, off3 = sections(pack)[3]
-            ws = struct.unpack_from("<150I", pack, off3)
+            ws = struct.unpack_from("<152I", pack, off3)
             stream = ws[4:]
             assert stream[0] == 0x002E0000 and stream[9] == 0x00010001
             assert stream[10] == 1024 and stream[13] == 0x93618005
-            task1 = stream[46:]
+            assert stream[46] == 0 and stream[47] == 0
+            task1 = stream[48:]
             assert task1[0] == 0x00640001 and task1[1] == 0
             assert all(w == 0x2000 for w in task1[44:60])
             ne = task1.index(0x80049241)
             assert list(task1[ne + 1:ne + 4]) == [0x10000082, 0x103C00, 0x3C00]
         print("linear [1,1024]x[384,1024]: 6 k1024_n64 packs, slabs + stream fields verified")
+
+        # Forced non-multiple-of-256 widths above 256 keep the packed slab
+        # order: the stripe-interleaved permutation only applies when
+        # N % 256 == 0 and N > 256 (it is not a bijection elsewhere; at
+        # n=384 the unguarded form collided c=1 with c=16 on slot 1).
+        for forced in (384, 640):
+            write_weights(root, forced, 1024)
+            (root / "model.mil").write_text(
+                mil_linear("[1, 1024]", "[%d, 1024]" % forced, "[1, %d]" % forced))
+            env = dict(os.environ, MIL_HWXC_H18G_EXPERIMENTAL_MATVEC="1",
+                       MIL_HWXC_H18G_MATVEC_N=str(forced))
+            args = [str(compiler), "--target", "H18G", "--mil", str(root / "model.mil"),
+                    "--model-root", str(root), "--output", str(root / ("out-fn%d" % forced)),
+                    "--input", str(root / "xk.fp16")]
+            result = subprocess.run(args, capture_output=True, text=True, env=env)
+            assert result.returncode == 0, result.stderr
+            manifest = json.loads(
+                (root / ("out-fn%d" % forced) / "manifest.json").read_bytes())
+            assert len(manifest["programs"]) == 1
+            pack = (root / ("out-fn%d" % forced) /
+                    manifest["programs"][0]["file"]).read_bytes()
+            slab = until_weights(pack, 1024, forced)
+            source = struct.unpack("<%dH" % (forced * 1024),
+                                   (root / "weights.bin").read_bytes()[128:])
+            want = [source[n * 1024 + k]
+                    for k in range(1024) for n in range(forced)]
+            assert slab == want, (forced, "non-256-multiple slab not packed")
+        print("forced MATVEC_N 384/640: non-256-multiple slabs stay packed")
 
         # Refusals.
         (root / "model.mil").write_text(

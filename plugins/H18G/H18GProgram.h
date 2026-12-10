@@ -228,13 +228,14 @@ inline void encode(std::uint8_t *out, const std::uint8_t *input, const std::uint
 //     descriptor (extra 0x4904 word on H18G), header[1] stays zero, the
 //     common-block 0x3c word is 0x10200004, and 0x40 is N/32.
 //   - N >= 256 uses the standard ne pair; 0x3c is 0x10211104 (or 0x10244404
-//     at N == 1024); header[1] = W/64KiB + W/1MiB for weight bytes W = K*N*2.
+//     when W = K*N*2 >= 2 MiB); header[1] = W/64KiB + W/1MiB.
 //   - the kernel DMA ramp is 16 tiles of K*N*2/16 bytes; the [1,1024]x[64,1024]
 //     pack reuses the proven 0x2000 stride because K*N*2 is the same 128 KiB.
 // The 0x3c/0x40 and ne-record rules between the sampled grid points are
-// interpolations; on-device proof exists at (K,N) = (256,256) only.
+// interpolations; on-device proof exists at K = 1024, N = 256/512/1024
+// (m6 accel0, CALL_ONE + CALL_IO, all fp16-exact).
 inline bool matvecShapeSupported(std::size_t kdim, std::size_t ndim) {
-    if (ndim % tileColumns || !ndim || ndim > 1024) return false;
+    if (ndim % tileColumns || !ndim || ndim > 4096) return false;
     if (!kdim || kdim > 4096) return false;
     return true;
 }
@@ -244,7 +245,11 @@ inline std::size_t matvecStreamBytes(std::size_t kdim, std::size_t ndim) {
     std::size_t task1 = 99;
     if (ndim <= 64) task1 += 1;              // third ne-descriptor word
     if (ndim == 16) task1 -= 1;              // 0x1c dim word dropped
-    return 16 + (task0 + task1) * 4;
+    // Task headers sit on 16-byte boundaries in the text stream: zero-pad
+    // each non-final task up to the next boundary. The K!=256 task0 is 184
+    // bytes (8 mod 16) so the long-form stream is 8 bytes longer than the
+    // packed word count; at K=256 task0 is 176 bytes and needs no pad.
+    return 16 + ((task0 * 4 + 15) & ~std::size_t{15}) + task1 * 4;
 }
 
 inline std::size_t matvecWeightBytes(std::size_t kdim, std::size_t ndim) {
@@ -298,8 +303,11 @@ inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
                                       static_cast<std::uint32_t>(inSurf), 0,
                                       static_cast<std::uint32_t>(offs[6]), 0,
                                       static_cast<std::uint32_t>(inSurf)});
-    for (std::size_t i = 0; i < kdim; ++i)
-        std::memcpy(out + offs[6] + i * rowPitch, input + i * 2, 2);
+    // The declared span strides the elements on the 64-byte row pitch, but
+    // the engine reads the payload itself dense — K*2 bytes at the surface
+    // base (wAX M6 gate: pitched embed produces wrong output, dense is
+    // fp16-exact).
+    std::memcpy(out + offs[6], input, kdim * 2);
 
     auto *generic = out + offs[0];
     writeWords(generic, {1, 0x10});
@@ -309,11 +317,28 @@ inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
     writeWords(generic + 0x238, {1, outputBuffer, 1, 0, 2, 0, 0, 0,
                                  static_cast<std::uint32_t>(outSurf), 0, 0xffff});
 
+    // The engine fetches the coefficient slab as column tiles with a
+    // stride-(N/256) modular walk: the columns are interleaved as
+    // N/256 stripes of 16, so column tile c lands at slab slot
+    // stripes * (c % 16) + c / 16. At N=1024 that is wAX's verified
+    // g -> 4*(g%16) + g/16; at N=512 the two 16-column halves interleave;
+    // at N=256 and below, and at any non-multiple of 256, the order is
+    // the packed order (the stripe form is only a bijection when
+    // N % 256 == 0 and N > 256). Verified output-exact on M6 accel0
+    // (wAX gate at f44d011): m1 K=1024 x N = 256, 512, 1024, 2048,
+    // 4096 all fp16-exact vs fp64 gold, CALL_ONE digest == CALL_IO;
+    // plus the 128-program m64k1024n2048 resident ladder
+    // (max_rel_l2 = 1.25e-4).
+    const std::size_t stripes = ndim % 256 == 0 ? ndim / 256 : 1;
     auto *coefficients = out + offs[1] + surfaceBytes;
     for (std::size_t n = 0; n < ndim; n += tileColumns) {
+        const std::size_t col = n / tileColumns;
+        const std::size_t slab =
+            stripes > 1 ? stripes * (col % 16) + col / 16 : col;
+        auto *slot = coefficients + slab * kdim * tileColumns * 2;
         for (std::size_t k = 0; k < kdim; ++k) {
-            std::memcpy(coefficients, weights + (k * ndim + n) * 2, tileColumns * 2);
-            coefficients += tileColumns * 2;
+            std::memcpy(slot, weights + (k * ndim + n) * 2, tileColumns * 2);
+            slot += tileColumns * 2;
         }
     }
 
@@ -341,8 +366,14 @@ inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
     words.insert(words.end(), {0x23809346, 0, 0});
     words.insert(words.end(), {0x22001344, 0});
 
+    // Task headers are walked on 16-byte boundaries: zero-pad task0 so
+    // task1's header lands aligned (its declared count excludes the pad).
+    const std::size_t task0Pad =
+        (16 - (task0 * 4) % 16) % 16;
+    words.insert(words.end(), task0Pad / 4, 0);
+
     // task1: compute + output
-    const std::size_t task1 = streamB / 4 - 4 - task0;
+    const std::size_t task1 = streamB / 4 - 4 - task0 - task0Pad / 4;
     words.push_back(static_cast<std::uint32_t>(task1) << 16 | 1);
     const std::uint32_t hdr1 =
         ndim <= 64 ? 0 : static_cast<std::uint32_t>(wBytes / 0x10000 + wBytes / 0x100000);
@@ -359,8 +390,13 @@ inline void encodeMatvec(std::uint8_t *out, const std::uint8_t *input,
     if (ndim == 16) {
         words.insert(words.end(), {0x93408005, 1, 1, 1, 0x10200004, 0, 0x200000});
     } else {
+        // 0x3c is 0x10200004 for small outputs, 0x10211104 in the common
+        // envelope, and 0x10244404 only when the coefficient slab reaches
+        // 2 MiB (oracle-verified: k1024n1024 is the sole 0x444 datapoint;
+        // k32/k256/k512 x n1024 all stay 0x10211104).
         const std::uint32_t w3c =
-            ndim == 1024 ? 0x10244404 : (ndim <= 64 ? 0x10200004 : 0x10211104);
+            wBytes >= 0x200000 ? 0x10244404
+                               : (ndim <= 64 ? 0x10200004 : 0x10211104);
         words.insert(words.end(), {0x93418005, 1, 1, static_cast<std::uint32_t>(ndim), 1,
                                    w3c, static_cast<std::uint32_t>(ndim / 32 > 4 ? 4 : ndim / 32),
                                    0x200000});

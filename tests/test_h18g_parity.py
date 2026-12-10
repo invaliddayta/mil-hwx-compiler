@@ -7,7 +7,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACK_SHA = "db5a02955ad912f8eca31e7f00eb74ad1b01970bd92683e105ce636cdfa9762a"
+# The K=256 pack stays byte-identical to the first device-proven emit;
+# the same dense-input layout was then verified on M6 accel0 at emitter
+# f44d011 (wAX gate: n256 CALL_ONE digest 0x8e6f34c3a5129eed == CALL_IO
+# digest, 256/256 fp16-exact vs fp64 gold).
+PACK_SHA = "32e86745d8ab452939efa72f47aaaeeda18a158b4aa49bb9022c6c651c0971cb"
 MIL = """program(1.3)
 [buildInfo = dict<string, string>({})]
 {
@@ -78,12 +82,10 @@ def input_surface_offset(pack):
 def check_input_emission(compiler, root, image):
     # main() left model.mil in the transpose_x refusal form; restore it.
     (root / "model.mil").write_text(MIL)
-    # The --input fp16 vector is embedded at the input surface, one element
-    # in the low two bytes of each 64-byte row-pitch cell.
+    # The --input fp16 vector is embedded dense at the input surface base.
     offset = input_surface_offset(image)
     surface = image[offset:offset + 0x4000]
-    assert b"".join(surface[i * 64:i * 64 + 2] for i in range(256)) == \
-        (root / "x.fp16").read_bytes()
+    assert surface[:512] == (root / "x.fp16").read_bytes()
 
     # A second input produces a pack that differs only inside the input
     # surface (the surface is zero-padded to 0x4000 bytes).
@@ -93,8 +95,7 @@ def check_input_emission(compiler, root, image):
     image_b = (root / "out-b" / "program-0.anep").read_bytes()
     assert input_surface_offset(image_b) == offset
     surface_b = image_b[offset:offset + 0x4000]
-    assert b"".join(surface_b[i * 64:i * 64 + 2] for i in range(256)) == \
-        (root / "y.fp16").read_bytes()
+    assert surface_b[:512] == (root / "y.fp16").read_bytes()
     assert (image[:offset] + image[offset + 0x4000:]) == \
            (image_b[:offset] + image_b[offset + 0x4000:])
 
