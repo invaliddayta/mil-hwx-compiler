@@ -965,6 +965,333 @@ Program genericReduceProgram(NormOperation operation, NormShape shape) {
     return program;
 }
 
+bool isPowerOfTwo(std::uint32_t value) {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+std::uint32_t exactLog2(std::uint32_t value) {
+    std::uint32_t shift = 0;
+    while (value > 1u) {
+        value >>= 1u;
+        ++shift;
+    }
+    return shift;
+}
+
+std::uint32_t peNormBankPad(std::uint32_t channelBytes) {
+    const std::uint32_t rem = channelBytes % 0x400u;
+    if (rem == 0u) return 0x20u;
+    if (rem == 0x200u) return 0x10u;
+    return 0u;
+}
+
+void patchH14NormRegister(std::vector<std::uint8_t> &stream, std::size_t offset,
+                          std::size_t bytes, std::uint32_t address,
+                          std::uint32_t value) {
+    const std::size_t regOffset =
+        h14RegisterOffset(stream, offset, bytes, address);
+    storeLE32(stream, regOffset, value);
+}
+
+void patchLayerNormEpsilon(Program &program, std::uint16_t epsilonBits) {
+    if (epsilonBits == 0x00a8u) return;
+    std::size_t matchedOffset = 0;
+    std::size_t matches = 0;
+    for (std::uint32_t task = 0; task != program.taskCount; ++task) {
+        const auto span = h14TaskSpan(program.taskStream, task);
+        std::size_t word = 0;
+        if (findH14RegisterOffset(program.taskStream, span.first, span.second,
+                                  0x908, word) &&
+            loadLE32(program.taskStream, word) == 0x3c0000a8u) {
+            matchedOffset = word;
+            ++matches;
+        }
+    }
+    if (matches != 1)
+        throw std::logic_error(
+            "H14 layer_norm stream does not carry a unique 0x908 epsilon word");
+    storeLE32(program.taskStream, matchedOffset,
+              0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) LayerNorm on {1, 1, W} for
+/// power-of-two widths 32..2048. Verified word-for-word against all 3 decoded
+/// {1, 1, 64/128/512} oracles (3 tasks, 101 words, udw=0).
+const OracleNormTemplate *genericLastAxisLayerNormAnchor(
+    NormOperation operation, NormShape shape) {
+    if (operation != NormOperation::LayerNorm || shape.axisMask != 0x08u ||
+        !shape.keepDims)
+        return nullptr;
+    if (!sameShape(shape.input, shape.output)) return nullptr;
+    if (shape.input.channels != 1u || shape.input.height != 1u) return nullptr;
+    const std::uint32_t w = shape.input.width;
+    if (!isPowerOfTwo(w) || w < 32u || w > 2048u) return nullptr;
+    const NormShape anchorShape{{1, 1, 512}, {1, 1, 512}, 0x08u, true};
+    const auto *anchor = normTemplate(NormOperation::LayerNorm, anchorShape);
+    return (anchor && anchor->taskCount == 3u) ? anchor : nullptr;
+}
+
+Program genericLastAxisLayerNormProgram(const OracleNormTemplate &anchor,
+                                        NormShape shape,
+                                        std::uint16_t epsilonBits) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t log2W = exactLog2(w);
+    const std::uint32_t dims = 0x10000u | w;
+    const std::uint32_t wBytes = w * 2u;
+    const std::uint32_t invW = fp32Bits(1.0f / static_cast<float>(w));
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x90c, invW);
+
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x90c, invW);
+
+    const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x534, wBytes + 0x40u);
+
+    patchLayerNormEpsilon(program, epsilonBits);
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) Softmax on {1, 1, W} for
+/// power-of-two widths 128..2048. Verified word-for-word against both decoded
+/// {1, 1, 128/512} oracles (5 tasks, 181 words, udw=0).
+const OracleNormTemplate *genericLastAxisVectorSoftmaxAnchor(
+    NormOperation operation, NormShape shape) {
+    if (operation != NormOperation::Softmax || shape.axisMask != 0x08u ||
+        !shape.keepDims)
+        return nullptr;
+    if (!sameShape(shape.input, shape.output)) return nullptr;
+    if (shape.input.channels != 1u || shape.input.height != 1u) return nullptr;
+    const std::uint32_t w = shape.input.width;
+    if (!isPowerOfTwo(w) || w < 128u || w > 2048u) return nullptr;
+    const NormShape anchorShape{{1, 1, 512}, {1, 1, 512}, 0x08u, true};
+    const auto *anchor = normTemplate(NormOperation::Softmax, anchorShape);
+    return (anchor && anchor->taskCount == 5u) ? anchor : nullptr;
+}
+
+Program genericLastAxisVectorSoftmaxProgram(const OracleNormTemplate &anchor,
+                                            NormShape shape) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t log2W = exactLog2(w);
+    const std::uint32_t dims = 0x10000u | w;
+    const std::uint32_t wBytes = w * 2u;
+    const std::uint32_t bufBytes = wBytes + 0x10u;
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x508, bufBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, wBytes);
+
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x508, bufBytes);
+
+    const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x014, dims);
+
+    const auto [t3Off, t3Bytes] = h14TaskSpan(program.taskStream, 3);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x030, log2W);
+
+    const auto [t4Off, t4Bytes] = h14TaskSpan(program.taskStream, 4);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x534, bufBytes);
+
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) Softmax on {C, 1, W} for
+/// W in {32, 64, 128} and C in {8} U {16*k} within the proven 16 KiB zero-UDW
+/// envelope (C * W * 2 <= 0x4000). Verified word-for-word against all 5
+/// decoded {8/32/64, 1, 32/64/128} oracles (5 tasks, 193 words, udw=0).
+const OracleNormTemplate *genericLastAxisChannelSoftmaxAnchor(
+    NormOperation operation, NormShape shape) {
+    if (operation != NormOperation::Softmax || shape.axisMask != 0x08u ||
+        !shape.keepDims)
+        return nullptr;
+    if (!sameShape(shape.input, shape.output)) return nullptr;
+    if (shape.input.height != 1u) return nullptr;
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    if (w != 32u && w != 64u && w != 128u) return nullptr;
+    if (c != 8u && (c < 16u || c % 16u != 0u)) return nullptr;
+    if (static_cast<std::uint64_t>(c) * w * 2u > 0x4000u) return nullptr;
+    const NormShape anchorShape{{64, 1, 128}, {64, 1, 128}, 0x08u, true};
+    const auto *anchor = normTemplate(NormOperation::Softmax, anchorShape);
+    return (anchor && anchor->taskCount == 5u) ? anchor : nullptr;
+}
+
+Program genericLastAxisChannelSoftmaxProgram(const OracleNormTemplate &anchor,
+                                             NormShape shape) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t log2W = exactLog2(w);
+    const std::uint32_t s = 7u - log2W;
+    const std::uint32_t dims = 0x10000u | w;
+    const std::uint32_t wBytes = w * 2u;
+    const std::uint32_t cwBytes = c * wBytes;
+    const std::uint32_t redBytes =
+        std::max<std::uint32_t>(16u, (c * 2u + 15u) & ~15u);
+    const std::uint32_t totalBytes = cwBytes + redBytes;
+    const std::uint32_t t1Reg30 = (s << 4u) | log2W;
+    const std::uint32_t t2Hdr7 = c <= 8u ? 0x40001u : 0x50001u;
+    const std::uint32_t t2Reg38 =
+        (c <= 8u ? 0x180001u : 0x200001u) | (s << 16u) | (s << 12u) | (s << 8u);
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x508, totalBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, cwBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, cwBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, cwBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x111c, wBytes);
+
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x030, t1Reg30);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x508, totalBytes);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x534, redBytes);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x538, wBytes);
+
+    const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
+    storeLE32(program.taskStream, t2Off + 28, t2Hdr7);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x038, t2Reg38);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x508, redBytes);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x534, redBytes);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x538, wBytes);
+
+    const auto [t3Off, t3Bytes] = h14TaskSpan(program.taskStream, 3);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x508, redBytes);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x50c, wBytes);
+
+    const auto [t4Off, t4Bytes] = h14TaskSpan(program.taskStream, 4);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x51c, redBytes);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x520, wBytes);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x534, totalBytes);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x1514, wBytes);
+
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) Reduce{Sum,Mean,Max} on
+/// {C, 1, W} -> {C, 1, 1} for W in {64, 128} and C >= 8 (multiple of 8) within
+/// the proven 8 KiB zero-UDW envelope (C * W * 2 <= 0x2000). Verified
+/// word-for-word against all 9 decoded {8/64, 1, 64} and {8, 1, 128} oracles.
+const OracleNormTemplate *genericLastAxisReduceAnchor(NormOperation operation,
+                                                      NormShape shape) {
+    if (operation != NormOperation::ReduceSum &&
+        operation != NormOperation::ReduceMean &&
+        operation != NormOperation::ReduceMax)
+        return nullptr;
+    if (shape.axisMask != 0x08u || !shape.keepDims) return nullptr;
+    if (shape.input.height != 1u) return nullptr;
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    if (w != 64u && w != 128u) return nullptr;
+    if (c < 8u || c % 8u != 0u) return nullptr;
+    if (!sameShape(shape.output, ElementwiseShape{c, 1u, 1u})) return nullptr;
+    if (static_cast<std::uint64_t>(c) * w * 2u > 0x2000u) return nullptr;
+    const std::uint32_t anchorC = w == 64u ? 64u : 8u;
+    const NormShape anchorShape{{anchorC, 1u, w}, {anchorC, 1u, 1u}, 0x08u, true};
+    const auto *anchor = normTemplate(operation, anchorShape);
+    return (anchor && anchor->taskCount == 1u) ? anchor : nullptr;
+}
+
+Program genericLastAxisReduceProgram(const OracleNormTemplate &anchor,
+                                     NormShape shape) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t r514 = w == 64u ? c * 0x80u : c * 0x40u;
+    const std::uint32_t r510 = r514 + peNormBankPad(r514);
+    const std::uint32_t r534 = w == 64u ? r510 : r510 * 4u;
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, r510);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, r514);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, r514);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x534, r534);
+
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
 } // namespace
 
 bool supportsNormParity(NormOperation operation, NormShape shape,
@@ -973,45 +1300,44 @@ bool supportsNormParity(NormOperation operation, NormShape shape,
         !isPositiveFiniteFp16(epsilonBits))
         return false;
     return normTemplate(operation, shape) != nullptr ||
-           genericReduceShape(operation, shape);
+           genericReduceShape(operation, shape) ||
+           genericLastAxisLayerNormAnchor(operation, shape) != nullptr ||
+           genericLastAxisVectorSoftmaxAnchor(operation, shape) != nullptr ||
+           genericLastAxisChannelSoftmaxAnchor(operation, shape) != nullptr ||
+           genericLastAxisReduceAnchor(operation, shape) != nullptr;
 }
 
 Program encodeNormParity(NormOperation operation, NormShape shape,
                          std::uint16_t epsilonBits) {
-    const auto *source = normTemplate(operation, shape);
-    if (!source) {
-        if (genericReduceShape(operation, shape))
-            return genericReduceProgram(operation, shape);
-        throw std::invalid_argument(
-            "H14 normalization geometry is outside the decoded parity envelope");
-    }
     if (operation == NormOperation::LayerNorm &&
         !isPositiveFiniteFp16(epsilonBits))
         throw std::invalid_argument(
             "H14 layer_norm epsilon must be a positive finite fp16 value");
+    const auto *source = normTemplate(operation, shape);
+    if (!source) {
+        if (genericReduceShape(operation, shape))
+            return genericReduceProgram(operation, shape);
+        if (const auto *anchor =
+                genericLastAxisLayerNormAnchor(operation, shape))
+            return genericLastAxisLayerNormProgram(*anchor, shape, epsilonBits);
+        if (const auto *anchor =
+                genericLastAxisVectorSoftmaxAnchor(operation, shape))
+            return genericLastAxisVectorSoftmaxProgram(*anchor, shape);
+        if (const auto *anchor =
+                genericLastAxisChannelSoftmaxAnchor(operation, shape))
+            return genericLastAxisChannelSoftmaxProgram(*anchor, shape);
+        if (const auto *anchor =
+                genericLastAxisReduceAnchor(operation, shape))
+            return genericLastAxisReduceProgram(*anchor, shape);
+        throw std::invalid_argument(
+            "H14 normalization geometry is outside the decoded parity envelope");
+    }
     Program program = streamProgram(source->text, source->textWords,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
-    if (operation == NormOperation::LayerNorm && epsilonBits != 0x00a8u) {
-        std::size_t matchedOffset = 0;
-        std::size_t matches = 0;
-        for (std::uint32_t task = 0; task != program.taskCount; ++task) {
-            const auto span = h14TaskSpan(program.taskStream, task);
-            std::size_t word = 0;
-            if (findH14RegisterOffset(program.taskStream, span.first,
-                                      span.second, 0x908, word) &&
-                loadLE32(program.taskStream, word) == 0x3c0000a8u) {
-                matchedOffset = word;
-                ++matches;
-            }
-        }
-        if (matches != 1)
-            throw std::logic_error(
-                "H14 layer_norm stream does not carry a unique 0x908 epsilon word");
-        storeLE32(program.taskStream, matchedOffset,
-                  0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
-    }
+    if (operation == NormOperation::LayerNorm)
+        patchLayerNormEpsilon(program, epsilonBits);
     program.constants = normConstants(source->constants, source->constantBytes);
     program.scratchDescriptorWord = source->scratchDescriptorWord;
     program.inputs = {elementwiseTensor(5, source->input)};
