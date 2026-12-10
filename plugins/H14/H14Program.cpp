@@ -965,6 +965,368 @@ Program genericReduceProgram(NormOperation operation, NormShape shape) {
     return program;
 }
 
+constexpr std::uint64_t maxSingleTileSpatialNormL2Bytes = 0x80000ull;
+
+std::uint32_t spatialNormL2RowBytes(std::uint32_t width) {
+    const std::uint32_t row = (width * 2u + 15u) & ~15u;
+    return row < 16u ? 16u : row;
+}
+
+std::uint32_t spatialNormInRowBytes(std::uint32_t width) {
+    return (width * 2u + 63u) & ~63u;
+}
+
+/// H14 PE L2 SRAM bank-conflict stride padding: strides aligned to 1024 bytes
+/// take +32 bytes and odd 512-byte half-boundaries take +16 bytes, verified
+/// across all 24 decoded spatial pooling and spatial layer_norm oracles.
+std::uint32_t spatialNormBankPad(std::uint32_t strideBytes) {
+    if (strideBytes == 0u) return 0u;
+    const std::uint32_t rem = strideBytes % 0x400u;
+    if (rem == 0u) return 0x20u;
+    if (rem == 0x200u) return 0x10u;
+    return 0u;
+}
+
+/// 64 KiB L2 SRAM page allocation bitmask stored in task header word 6 for
+/// multi-task H14 spatial normalization streams.
+std::uint32_t spatialNormL2PageMask(std::uint64_t liveBytes) {
+    const std::uint64_t pages = (liveBytes + 0xffffull) / 0x10000ull;
+    if (pages == 0u || pages >= 32u)
+        throw std::invalid_argument(
+            "H14 spatial normalization L2 page mask overflows");
+    return (std::uint32_t(1) << static_cast<std::uint32_t>(pages)) - 1u;
+}
+
+bool isSpatialNormPow2Height(std::uint32_t height) {
+    return height == 2u || height == 4u || height == 8u ||
+           height == 16u || height == 32u;
+}
+
+std::uint32_t spatialNormLog2(std::uint32_t value) {
+    std::uint32_t shift = 0;
+    while ((std::uint32_t(1) << shift) < value) ++shift;
+    return shift;
+}
+
+void setSpatialNormHeaderWord(std::vector<std::uint8_t> &stream,
+                              std::uint32_t task, std::size_t wordIndex,
+                              std::uint32_t value) {
+    const auto span = h14TaskSpan(stream, task);
+    if (wordIndex >= taskHeaderWords ||
+        span.second < taskHeaderWords * sizeof(std::uint32_t))
+        throw std::logic_error("H14 task header word index out of range");
+    storeLE32(stream, span.first + wordIndex * sizeof(std::uint32_t), value);
+}
+
+void setSpatialNormRegister(std::vector<std::uint8_t> &stream,
+                            std::uint32_t task, std::uint32_t address,
+                            std::uint32_t value) {
+    const auto span = h14TaskSpan(stream, task);
+    const auto offset =
+        h14RegisterOffset(stream, span.first, span.second, address);
+    storeLE32(stream, offset, value);
+}
+
+const OracleNormTemplate *genericSpatialNormAnchor(NormOperation operation,
+                                                   NormShape shape) {
+    if (!shape.keepDims) return nullptr;
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t h = shape.input.height;
+    const std::uint32_t w = shape.input.width;
+    if (c == 0u || c > 16384u || w < 1u || w > 32u) return nullptr;
+    const std::uint64_t l2Row = spatialNormL2RowBytes(w);
+    const std::uint64_t inRow = spatialNormInRowBytes(w);
+
+    if (isGenericReduceOp(operation) && shape.axisMask == 0x0cu) {
+        if (shape.output.channels != c || shape.output.height != 1u ||
+            shape.output.width != 1u)
+            return nullptr;
+        if (c < 16u || (c % 16u) != 0u || !isSpatialNormPow2Height(h))
+            return nullptr;
+        const std::uint64_t r514 = static_cast<std::uint64_t>(c) * l2Row;
+        if (r514 > maxSingleTileSpatialNormL2Bytes) return nullptr;
+        const std::uint64_t r510 =
+            r514 + spatialNormBankPad(static_cast<std::uint32_t>(r514));
+        if (r510 * h > maxSingleTileSpatialNormL2Bytes) return nullptr;
+        const NormShape anchorShape{{64, 8, 8}, {64, 1, 1}, 0x0cu, true};
+        const auto *anchor = normTemplate(operation, anchorShape);
+        return (anchor && anchor->taskCount == 1u) ? anchor : nullptr;
+    }
+
+    if (isGenericReduceOp(operation) && shape.axisMask == 0x0eu) {
+        if (shape.output.channels != 1u || shape.output.height != 1u ||
+            shape.output.width != 1u)
+            return nullptr;
+        if (c < 32u || (c % 16u) != 0u || h < 2u || h > 64u) return nullptr;
+        const std::uint64_t r518 = static_cast<std::uint64_t>(h) * l2Row;
+        if (r518 > maxSingleTileSpatialNormL2Bytes) return nullptr;
+        const std::uint64_t r510 =
+            r518 + spatialNormBankPad(static_cast<std::uint32_t>(r518));
+        if (r510 * c > maxSingleTileSpatialNormL2Bytes) return nullptr;
+        const NormShape anchorShape{{64, 8, 8}, {1, 1, 1}, 0x0eu, true};
+        const auto *anchor = normTemplate(operation, anchorShape);
+        return (anchor && anchor->taskCount == 1u) ? anchor : nullptr;
+    }
+
+    if (operation == NormOperation::LayerNorm && shape.axisMask == 0x0cu) {
+        if (!sameShape(shape.input, shape.output)) return nullptr;
+        if (c < 16u || (c % 16u) != 0u || !isSpatialNormPow2Height(h))
+            return nullptr;
+        const std::uint64_t r514 = static_cast<std::uint64_t>(c) * l2Row;
+        if (r514 > maxSingleTileSpatialNormL2Bytes) return nullptr;
+        const std::uint64_t r510 =
+            r514 + spatialNormBankPad(static_cast<std::uint32_t>(r514));
+        const std::uint64_t r534 =
+            r510 * h + static_cast<std::uint64_t>(c) * 4ull;
+        if (r534 > maxSingleTileSpatialNormL2Bytes) return nullptr;
+        const NormShape anchorShape{{64, 8, 8}, {64, 8, 8}, 0x0cu, true};
+        const auto *anchor = normTemplate(operation, anchorShape);
+        return (anchor && anchor->taskCount == 3u) ? anchor : nullptr;
+    }
+
+    if (operation == NormOperation::LayerNorm && shape.axisMask == 0x0eu) {
+        if (!sameShape(shape.input, shape.output)) return nullptr;
+        if (c < 32u || (c % 32u) != 0u || !isSpatialNormPow2Height(h))
+            return nullptr;
+        const std::uint64_t t0R518 = static_cast<std::uint64_t>(h) * l2Row;
+        const std::uint64_t t2R514 = static_cast<std::uint64_t>(c) * l2Row;
+        if (t0R518 > maxSingleTileSpatialNormL2Bytes ||
+            t2R514 > maxSingleTileSpatialNormL2Bytes)
+            return nullptr;
+        const std::uint64_t t0R510 =
+            t0R518 + spatialNormBankPad(static_cast<std::uint32_t>(t0R518));
+        const std::uint64_t t2R510 =
+            t2R514 + spatialNormBankPad(static_cast<std::uint32_t>(t2R514));
+        if (t0R510 * c + 0x40ull > maxSingleTileSpatialNormL2Bytes ||
+            t2R510 * h + 0x40ull > maxSingleTileSpatialNormL2Bytes)
+            return nullptr;
+        const std::uint64_t inBytes =
+            static_cast<std::uint64_t>(c) * h * inRow;
+        if (inBytes > std::numeric_limits<std::uint32_t>::max()) return nullptr;
+        const NormShape anchorShape{{64, 8, 8}, {64, 8, 8}, 0x0eu, true};
+        const auto *anchor = normTemplate(operation, anchorShape);
+        return (anchor && anchor->taskCount == 3u) ? anchor : nullptr;
+    }
+
+    return nullptr;
+}
+
+/// Generic H14 spatial pooling and spatial layer_norm synthesizer.
+///
+/// Anchors on the decoded (64, 8, 8) templates and patches shape, L2 bank-pad
+/// strides, 64 KiB L2 page masks, DMA plane strides, reciprocal scale words,
+/// and descriptor words. Reproduces all 24 decoded spatial templates across
+/// (32, 4, 4), (64, 8, 8), and (128, 16, 16) bit-for-bit.
+Program genericSpatialNormProgram(NormOperation operation, NormShape shape) {
+    const auto *anchor = genericSpatialNormAnchor(operation, shape);
+    if (!anchor)
+        throw std::invalid_argument(
+            "H14 spatial normalization geometry is outside the decoded parity envelope");
+
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t h = shape.input.height;
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t l2Row = spatialNormL2RowBytes(w);
+    const std::uint32_t inRow = spatialNormInRowBytes(w);
+    const std::uint32_t inPlane = inRow * h;
+    const std::uint64_t inBytes = static_cast<std::uint64_t>(c) * inPlane;
+
+    Program program = streamProgram(anchor->text, anchor->textWords,
+                                    anchor->taskCount,
+                                    anchor->programRecordCount,
+                                    anchor->unresolvedDescriptorWord);
+    auto &stream = program.taskStream;
+
+    if (isGenericReduceOp(operation) && shape.axisMask == 0x0cu) {
+        const std::uint64_t outBytes = static_cast<std::uint64_t>(c) * 64ull;
+        const std::uint32_t udw =
+            static_cast<std::uint32_t>(((inBytes + outBytes) * 3ull) / 102400ull);
+        const std::uint32_t r514 = c * l2Row;
+        const std::uint32_t r510 = r514 + spatialNormBankPad(r514);
+        const std::uint32_t r534 = r510 * h;
+        const std::uint32_t hw = (h << 16) | w;
+        const std::uint32_t r030 = (spatialNormLog2(h) << 4) | 0x4u;
+        setSpatialNormHeaderWord(stream, 0, 1, udw);
+        setSpatialNormRegister(stream, 0, 0x000, hw);
+        setSpatialNormRegister(stream, 0, 0x00c, c);
+        setSpatialNormRegister(stream, 0, 0x010, c);
+        setSpatialNormRegister(stream, 0, 0x014, hw);
+        setSpatialNormRegister(stream, 0, 0x02c, h);
+        setSpatialNormRegister(stream, 0, 0x030, r030);
+        setSpatialNormRegister(stream, 0, 0x50c, l2Row);
+        setSpatialNormRegister(stream, 0, 0x510, r510);
+        setSpatialNormRegister(stream, 0, 0x514, r514);
+        setSpatialNormRegister(stream, 0, 0x518, r514);
+        setSpatialNormRegister(stream, 0, 0x534, r534);
+        setSpatialNormRegister(stream, 0, 0x1118, inRow);
+        setSpatialNormRegister(stream, 0, 0x111c, inPlane);
+        if (operation == NormOperation::ReduceMean) {
+            setSpatialNormRegister(
+                stream, 0, 0x90c,
+                fp32Bits(1.0f / static_cast<float>(static_cast<std::uint64_t>(h) * w)));
+        }
+        program.unresolvedDescriptorWord = udw;
+        program.scratchDescriptorWord = 0u;
+    } else if (isGenericReduceOp(operation) && shape.axisMask == 0x0eu) {
+        const std::uint32_t udw =
+            static_cast<std::uint32_t>(((inBytes + 64ull) * 3ull) / 102400ull);
+        const std::uint32_t r518 = h * l2Row;
+        const std::uint32_t r510 = r518 + spatialNormBankPad(r518);
+        const std::uint32_t r534 = r510 * c;
+        const std::uint32_t cw = (c << 16) | w;
+        setSpatialNormHeaderWord(stream, 0, 1, udw);
+        setSpatialNormRegister(stream, 0, 0x000, cw);
+        setSpatialNormRegister(stream, 0, 0x004, h);
+        setSpatialNormRegister(stream, 0, 0x014, cw);
+        setSpatialNormRegister(stream, 0, 0x018, h);
+        setSpatialNormRegister(stream, 0, 0x02c, c);
+        setSpatialNormRegister(stream, 0, 0x50c, l2Row);
+        setSpatialNormRegister(stream, 0, 0x510, r510);
+        setSpatialNormRegister(stream, 0, 0x514, l2Row);
+        setSpatialNormRegister(stream, 0, 0x518, r518);
+        setSpatialNormRegister(stream, 0, 0x534, r534);
+        setSpatialNormRegister(stream, 0, 0x1118, inPlane);
+        setSpatialNormRegister(stream, 0, 0x1120, inRow);
+        if (operation == NormOperation::ReduceMean) {
+            setSpatialNormRegister(
+                stream, 0, 0x90c,
+                fp32Bits(1.0f / static_cast<float>(
+                                    static_cast<std::uint64_t>(c) * h * w)));
+        }
+        program.unresolvedDescriptorWord = udw;
+        program.scratchDescriptorWord = 0u;
+    } else if (operation == NormOperation::LayerNorm && shape.axisMask == 0x0cu) {
+        const std::uint32_t udw =
+            static_cast<std::uint32_t>((inBytes * 3ull) / 102400ull);
+        const std::uint32_t r514 = c * l2Row;
+        const std::uint32_t r510 = r514 + spatialNormBankPad(r514);
+        const std::uint32_t r534 = r510 * h + c * 4u;
+        const std::uint32_t l2Mask = spatialNormL2PageMask(r534);
+        const std::uint32_t hw = (h << 16) | w;
+        const std::uint32_t r030 = (spatialNormLog2(h) << 4) | 0x4u;
+        const std::uint32_t invHw =
+            fp32Bits(1.0f / static_cast<float>(static_cast<std::uint64_t>(h) * w));
+
+        setSpatialNormHeaderWord(stream, 0, 1, udw);
+        setSpatialNormHeaderWord(stream, 0, 6, l2Mask);
+        setSpatialNormRegister(stream, 0, 0x000, hw);
+        setSpatialNormRegister(stream, 0, 0x00c, c);
+        setSpatialNormRegister(stream, 0, 0x010, c);
+        setSpatialNormRegister(stream, 0, 0x014, hw);
+        setSpatialNormRegister(stream, 0, 0x02c, h);
+        setSpatialNormRegister(stream, 0, 0x030, r030);
+        setSpatialNormRegister(stream, 0, 0x508, c * 4u);
+        setSpatialNormRegister(stream, 0, 0x50c, l2Row);
+        setSpatialNormRegister(stream, 0, 0x510, r510);
+        setSpatialNormRegister(stream, 0, 0x514, r514);
+        setSpatialNormRegister(stream, 0, 0x518, r514);
+        setSpatialNormRegister(stream, 0, 0x90c, invHw);
+        setSpatialNormRegister(stream, 0, 0x1118, inRow);
+        setSpatialNormRegister(stream, 0, 0x111c, inPlane);
+
+        setSpatialNormHeaderWord(stream, 1, 6, l2Mask);
+        setSpatialNormRegister(stream, 1, 0x000, hw);
+        setSpatialNormRegister(stream, 1, 0x00c, c);
+        setSpatialNormRegister(stream, 1, 0x010, c);
+        setSpatialNormRegister(stream, 1, 0x014, hw);
+        setSpatialNormRegister(stream, 1, 0x02c, h);
+        setSpatialNormRegister(stream, 1, 0x030, r030);
+        setSpatialNormRegister(stream, 1, 0x51c, c * 4u);
+        setSpatialNormRegister(stream, 1, 0x520, l2Row);
+        setSpatialNormRegister(stream, 1, 0x524, r510);
+        setSpatialNormRegister(stream, 1, 0x534, c * 2u);
+        setSpatialNormRegister(stream, 1, 0x90c, invHw);
+
+        setSpatialNormHeaderWord(stream, 2, 1, udw);
+        setSpatialNormRegister(stream, 2, 0x000, hw);
+        setSpatialNormRegister(stream, 2, 0x00c, c);
+        setSpatialNormRegister(stream, 2, 0x010, c);
+        setSpatialNormRegister(stream, 2, 0x014, hw);
+        setSpatialNormRegister(stream, 2, 0x02c, h);
+        setSpatialNormRegister(stream, 2, 0x030, r030);
+        setSpatialNormRegister(stream, 2, 0x508, c * 4u);
+        setSpatialNormRegister(stream, 2, 0x50c, l2Row);
+        setSpatialNormRegister(stream, 2, 0x510, r510);
+        setSpatialNormRegister(stream, 2, 0x524, c * 2u);
+        setSpatialNormRegister(stream, 2, 0x534, r534);
+        setSpatialNormRegister(stream, 2, 0x1510, inRow);
+        setSpatialNormRegister(stream, 2, 0x1514, inPlane);
+
+        program.unresolvedDescriptorWord = udw;
+        program.scratchDescriptorWord = 0u;
+    } else if (operation == NormOperation::LayerNorm && shape.axisMask == 0x0eu) {
+        const std::uint32_t t0Udw =
+            static_cast<std::uint32_t>((inBytes * 3ull) / 102400ull);
+        const std::uint32_t t2Udw =
+            static_cast<std::uint32_t>(((inBytes * 2ull) * 3ull) / 102400ull);
+        const std::uint32_t t0R518 = h * l2Row;
+        const std::uint32_t t0R510 = t0R518 + spatialNormBankPad(t0R518);
+        const std::uint64_t t0Live =
+            static_cast<std::uint64_t>(t0R510) * c + 0x40ull;
+        const std::uint32_t l2Mask = spatialNormL2PageMask(t0Live);
+        const std::uint32_t t2R514 = c * l2Row;
+        const std::uint32_t t2R510 = t2R514 + spatialNormBankPad(t2R514);
+        const std::uint32_t t2R534 = t2R510 * h + 0x40u;
+        const std::uint32_t cw = (c << 16) | w;
+        const std::uint32_t hw = (h << 16) | w;
+        const std::uint32_t r030 = (spatialNormLog2(h) << 4) | 0x4u;
+        const std::uint32_t invChw = fp32Bits(
+            1.0f / static_cast<float>(static_cast<std::uint64_t>(c) * h * w));
+
+        setSpatialNormHeaderWord(stream, 0, 1, t0Udw);
+        setSpatialNormHeaderWord(stream, 0, 6, l2Mask);
+        setSpatialNormRegister(stream, 0, 0x000, cw);
+        setSpatialNormRegister(stream, 0, 0x004, h);
+        setSpatialNormRegister(stream, 0, 0x014, cw);
+        setSpatialNormRegister(stream, 0, 0x018, h);
+        setSpatialNormRegister(stream, 0, 0x50c, l2Row);
+        setSpatialNormRegister(stream, 0, 0x510, t0R510);
+        setSpatialNormRegister(stream, 0, 0x514, l2Row);
+        setSpatialNormRegister(stream, 0, 0x518, t0R518);
+        setSpatialNormRegister(stream, 0, 0x90c, invChw);
+        setSpatialNormRegister(stream, 0, 0x1118, inPlane);
+        setSpatialNormRegister(stream, 0, 0x1120, inRow);
+
+        setSpatialNormHeaderWord(stream, 1, 6, l2Mask);
+        setSpatialNormRegister(stream, 1, 0x000, cw);
+        setSpatialNormRegister(stream, 1, 0x004, h);
+        setSpatialNormRegister(stream, 1, 0x014, cw);
+        setSpatialNormRegister(stream, 1, 0x018, h);
+        setSpatialNormRegister(stream, 1, 0x02c, c);
+        setSpatialNormRegister(stream, 1, 0x524, t0R510);
+        setSpatialNormRegister(stream, 1, 0x528, l2Row);
+        setSpatialNormRegister(stream, 1, 0x90c, invChw);
+
+        setSpatialNormHeaderWord(stream, 2, 1, t2Udw);
+        setSpatialNormRegister(stream, 2, 0x000, hw);
+        setSpatialNormRegister(stream, 2, 0x00c, c);
+        setSpatialNormRegister(stream, 2, 0x010, c);
+        setSpatialNormRegister(stream, 2, 0x014, hw);
+        setSpatialNormRegister(stream, 2, 0x02c, h);
+        setSpatialNormRegister(stream, 2, 0x030, r030);
+        setSpatialNormRegister(stream, 2, 0x50c, l2Row);
+        setSpatialNormRegister(stream, 2, 0x510, t2R510);
+        setSpatialNormRegister(stream, 2, 0x514, t2R514);
+        setSpatialNormRegister(stream, 2, 0x518, t2R514);
+        setSpatialNormRegister(stream, 2, 0x534, t2R534);
+        setSpatialNormRegister(stream, 2, 0x1118, inRow);
+        setSpatialNormRegister(stream, 2, 0x111c, inPlane);
+        setSpatialNormRegister(stream, 2, 0x1510, inRow);
+        setSpatialNormRegister(stream, 2, 0x1514, inPlane);
+
+        program.unresolvedDescriptorWord = t2Udw;
+        program.scratchDescriptorWord = static_cast<std::uint32_t>(inBytes);
+    } else {
+        throw std::invalid_argument(
+            "H14 spatial normalization geometry is outside the decoded parity envelope");
+    }
+
+    program.constants = normConstants(anchor->constants, anchor->constantBytes);
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
 } // namespace
 
 bool supportsNormParity(NormOperation operation, NormShape shape,
@@ -973,26 +1335,34 @@ bool supportsNormParity(NormOperation operation, NormShape shape,
         !isPositiveFiniteFp16(epsilonBits))
         return false;
     return normTemplate(operation, shape) != nullptr ||
-           genericReduceShape(operation, shape);
+           genericReduceShape(operation, shape) ||
+           genericSpatialNormAnchor(operation, shape) != nullptr;
 }
 
 Program encodeNormParity(NormOperation operation, NormShape shape,
                          std::uint16_t epsilonBits) {
-    const auto *source = normTemplate(operation, shape);
-    if (!source) {
-        if (genericReduceShape(operation, shape))
-            return genericReduceProgram(operation, shape);
-        throw std::invalid_argument(
-            "H14 normalization geometry is outside the decoded parity envelope");
-    }
     if (operation == NormOperation::LayerNorm &&
         !isPositiveFiniteFp16(epsilonBits))
         throw std::invalid_argument(
             "H14 layer_norm epsilon must be a positive finite fp16 value");
-    Program program = streamProgram(source->text, source->textWords,
-                                    source->taskCount,
-                                    source->programRecordCount,
-                                    source->unresolvedDescriptorWord);
+    Program program;
+    if (const auto *source = normTemplate(operation, shape)) {
+        program = streamProgram(source->text, source->textWords,
+                                source->taskCount,
+                                source->programRecordCount,
+                                source->unresolvedDescriptorWord);
+        program.constants = normConstants(source->constants, source->constantBytes);
+        program.scratchDescriptorWord = source->scratchDescriptorWord;
+        program.inputs = {elementwiseTensor(5, source->input)};
+        program.output = elementwiseTensor(4, source->output);
+    } else if (genericReduceShape(operation, shape)) {
+        program = genericReduceProgram(operation, shape);
+    } else if (genericSpatialNormAnchor(operation, shape) != nullptr) {
+        program = genericSpatialNormProgram(operation, shape);
+    } else {
+        throw std::invalid_argument(
+            "H14 normalization geometry is outside the decoded parity envelope");
+    }
     if (operation == NormOperation::LayerNorm && epsilonBits != 0x00a8u) {
         std::size_t matchedOffset = 0;
         std::size_t matches = 0;
@@ -1012,10 +1382,6 @@ Program encodeNormParity(NormOperation operation, NormShape shape,
         storeLE32(program.taskStream, matchedOffset,
                   0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
     }
-    program.constants = normConstants(source->constants, source->constantBytes);
-    program.scratchDescriptorWord = source->scratchDescriptorWord;
-    program.inputs = {elementwiseTensor(5, source->input)};
-    program.output = elementwiseTensor(4, source->output);
     return program;
 }
 
