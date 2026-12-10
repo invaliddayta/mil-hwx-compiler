@@ -238,6 +238,38 @@ void fuseMatmulOutputScale(Program &program, std::uint16_t scaleBits);
 /// intermediate surfaces, so any multi-program relink would emit tasks that
 /// never exchange data.
 Program composePrograms(const std::vector<Program> &programs);
+
+/// The operation sequence a decoded multi-matvec chain records: two
+/// producers back-to-back, or two producers with a decoded epilogue folded
+/// into the first one's kernel.
+enum class ChainPattern : std::uint8_t {
+    MatvecMatvec,
+    MatvecReluMatvec,
+    MatvecLutMatvec,
+};
+
+/// True when the decoded corpus covers this multi-matvec chain pattern at
+/// the two producers' geometries. `first` is the x-side matvec
+/// {rows, reduction, columns}; `second` must reduce the first producer's
+/// columns.
+bool supportsChainParity(ChainPattern pattern, MatvecShape first,
+                         MatvecShape second);
+
+/// Encodes Apple's multi-task chain program for a covered (pattern,
+/// geometry) pair. `firstWeights`/`secondWeights` are the two producers'
+/// [columns, reduction] fp16 constants, spliced into the constant region in
+/// stream order; for the lookup-table pattern `lutTable` is the 128-byte
+/// table `unaryLutTable` returns, replicated at the head of the first
+/// producer's sixteen kernel-DMA lanes (the same layout
+/// `fuseMatmulLutPostOperation` grows). Pass null for the relu and
+/// two-matvec patterns. Throws when the pair is outside the decoded
+/// envelope.
+Program encodeChainParity(ChainPattern pattern, MatvecShape first,
+                          MatvecShape second, const std::uint8_t *lutTable,
+                          const std::uint8_t *firstWeights,
+                          std::size_t firstBytes,
+                          const std::uint8_t *secondWeights,
+                          std::size_t secondBytes);
 /// Byte lengths of the tasks a task stream carries, in stream order.
 std::vector<std::size_t> taskSizes(const std::vector<std::uint8_t> &stream);
 std::vector<std::uint8_t> encodeANEC(const Program &program);

@@ -79,13 +79,11 @@ def record_offset(index: int) -> int:
     return RECORD_BASE + index * RECORD_BYTES
 
 
-def weight_blob(shapes: list[tuple[int, ...]]) -> bytes:
-    """One weights.bin holding a distinct payload region per constant."""
+def record_blob(payloads: list[bytes]) -> bytes:
+    """One weights.bin holding each payload behind its own BLOBFILE record."""
     data_start = (record_offset(RECORD_CAPACITY) + 0x3F) & ~0x3F
-    payloads = [struct.pack("<H", VALUE_BASE + index % VALUE_SPAN)
-                * math.prod(shape) for index, shape in enumerate(shapes)]
     blob = bytearray(data_start + sum(len(payload) for payload in payloads))
-    struct.pack_into("<II", blob, 0, len(shapes), 2)
+    struct.pack_into("<II", blob, 0, len(payloads), 2)
     offset = data_start
     for index, payload in enumerate(payloads):
         struct.pack_into("<IIQQ", blob, record_offset(index),
@@ -93,6 +91,13 @@ def weight_blob(shapes: list[tuple[int, ...]]) -> bytes:
         blob[offset:offset + len(payload)] = payload
         offset += len(payload)
     return bytes(blob)
+
+
+def weight_blob(shapes: list[tuple[int, ...]]) -> bytes:
+    """One weights.bin holding a distinct payload region per constant."""
+    payloads = [struct.pack("<H", VALUE_BASE + index % VALUE_SPAN)
+                * math.prod(shape) for index, shape in enumerate(shapes)]
+    return record_blob(payloads)
 
 
 # --------------------------------------------------------------------------

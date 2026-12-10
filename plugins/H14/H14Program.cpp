@@ -116,6 +116,21 @@ struct OracleConvTemplate {
     std::uint32_t scratchDescriptorWord;
 };
 
+/// One minted multi-matvec chain, keyed by everything the compiler knows
+/// before it picks one: the operation sequence and each producer's matvec
+/// geometry.
+struct OracleChainTemplate {
+    ChainPattern pattern;
+    MatvecShape first;
+    MatvecShape second;
+    const std::uint32_t *text;
+    std::size_t textWords;
+    std::uint32_t taskCount;
+    std::uint32_t programRecordCount;
+    std::uint32_t unresolvedDescriptorWord;
+    std::uint32_t scratchDescriptorWord;
+};
+
 #include "H14ElementwiseTemplates.inc"
 #include "H17ElementwiseTemplates.inc"
 #include "H18ElementwiseTemplates.inc"
@@ -125,6 +140,7 @@ struct OracleConvTemplate {
 #include "H14ExpChainTemplates.inc"
 #include "H14NormTemplates.inc"
 #include "H14ConvTemplates.inc"
+#include "H14ChainTemplates.inc"
 // H14's exponential and reciprocal sections are the H13 tables byte-for-byte:
 // research/mint_h14_norm_probes.py resolves every decoded H14 section against
 // these words by SHA-256 before it emits a NormConstants kind.
@@ -1412,6 +1428,114 @@ Program composePrograms(const std::vector<Program> &programs) {
         "emitted correctly");
 }
 
+namespace {
+
+/// Bytes of the lookup table a decoded unary epilogue stores at the head of
+/// every kernel-DMA lane: 64 fp16 grid values.
+constexpr std::size_t lutTableBytes = 128;
+/// Kernel-DMA lanes the decoded matvec compute task splits the constant
+/// section across: lane offsets at register 0x1958 + lane*4 (lane 0 is the
+/// zero origin and carries no word), lane sizes at 0x1998 + lane*4.
+constexpr std::size_t matvecLaneCount = 16;
+
+bool sameShape(MatvecShape left, MatvecShape right) {
+    return left.rows == right.rows && left.reduction == right.reduction &&
+        left.columns == right.columns;
+}
+
+const OracleChainTemplate *chainTemplate(ChainPattern pattern,
+                                         MatvecShape first,
+                                         MatvecShape second) {
+    for (const OracleChainTemplate &candidate : kH14ChainTasks)
+        if (candidate.pattern == pattern && sameShape(candidate.first, first) &&
+            sameShape(candidate.second, second))
+            return &candidate;
+    return nullptr;
+}
+
+} // namespace
+
+bool supportsChainParity(ChainPattern pattern, MatvecShape first,
+                         MatvecShape second) {
+    return chainTemplate(pattern, first, second) != nullptr;
+}
+
+Program encodeChainParity(ChainPattern pattern, MatvecShape first,
+                          MatvecShape second, const std::uint8_t *lutTable,
+                          const std::uint8_t *firstWeights,
+                          std::size_t firstBytes,
+                          const std::uint8_t *secondWeights,
+                          std::size_t secondBytes) {
+    const OracleChainTemplate *source = chainTemplate(pattern, first, second);
+    if (!source)
+        throw std::invalid_argument(
+            "h14.chain-outside-envelope: this multi-matvec chain is outside "
+            "the decoded parity envelope");
+    Program program = streamProgram(source->text, source->textWords,
+                                    source->taskCount,
+                                    source->programRecordCount,
+                                    source->unresolvedDescriptorWord);
+    program.scratchDescriptorWord = source->scratchDescriptorWord;
+    const std::vector<std::uint8_t> packed[] = {
+        packMatvecWeights(source->first, firstWeights, firstBytes),
+        packMatvecWeights(source->second, secondWeights, secondBytes)};
+    // The constant region follows each kernel-DMA task's own lane map: lane
+    // sizes at 0x1998 + lane*4 carry the weight bytes plus the 128-byte
+    // lookup table when the task's NE word 0xd04 sets the LUT bit, and the
+    // lanes consume the two producers' packed weights in stream order.
+    std::vector<std::uint8_t> constants;
+    std::size_t producer = 0, cursor = 0;
+    for (std::uint32_t index = 0; index != source->taskCount; ++index) {
+        const auto span = h14TaskSpan(program.taskStream, index);
+        try {
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x1998);
+        } catch (const std::invalid_argument &) {
+            continue;   // no kernel-DMA segment on this task
+        }
+        const std::uint32_t flags = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0xd04));
+        const bool lut = flags & 0x00020000u;
+        for (std::size_t lane = 0; lane != matvecLaneCount; ++lane) {
+            std::size_t weight = loadLE32(program.taskStream,
+                h14RegisterOffset(program.taskStream, span.first, span.second,
+                                  0x1998 + lane * 4));
+            if (lut) {
+                if (weight < lutTableBytes || !lutTable)
+                    throw std::invalid_argument(
+                        "h14.chain-unrepresentable-edge: kernel-DMA lanes "
+                        "carry a decoded lookup table but none was supplied");
+                weight -= lutTableBytes;
+                constants.insert(constants.end(), lutTable,
+                                 lutTable + lutTableBytes);
+            }
+            if (cursor + weight > packed[producer].size())
+                throw std::invalid_argument(
+                    "h14.chain-unrepresentable-edge: kernel-DMA lanes "
+                    "overrun the producer's packed weights");
+            constants.insert(constants.end(),
+                             packed[producer].data() + cursor,
+                             packed[producer].data() + cursor + weight);
+            cursor += weight;
+            if (cursor == packed[producer].size() && !producer) {
+                producer = 1;
+                cursor = 0;
+            }
+        }
+    }
+    if (!producer || cursor != packed[1].size())
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: kernel-DMA lanes do not consume "
+            "the two producers' packed weights exactly");
+    program.constants = std::move(constants);
+    program.inputs = {
+        matvecTensor(5, source->first.rows, source->first.reduction)};
+    program.output =
+        matvecTensor(4, source->second.rows, source->second.columns);
+    return program;
+}
+
 void fuseElementwisePostOperation(Program &program, PostOperation operation) {
     if (operation != PostOperation::Relu)
         throw std::invalid_argument(
@@ -1474,14 +1598,6 @@ void fuseMatmulPostOperation(Program &program, PostOperation operation) {
             "decoded no-post-operation form (0x00101c00 or 0x00101c10)");
     storeLE32(program.taskStream, word, value | 0x00010000u);
 }
-
-/// Bytes of the lookup table a decoded unary epilogue stores at the head of
-/// every kernel-DMA lane: 64 fp16 grid values.
-constexpr std::size_t lutTableBytes = 128;
-/// Kernel-DMA lanes the decoded matvec compute task splits the constant
-/// section across: lane offsets at register 0x1958 + lane*4 (lane 0 is the
-/// zero origin and carries no word), lane sizes at 0x1998 + lane*4.
-constexpr std::size_t matvecLaneCount = 16;
 
 std::vector<std::uint8_t> unaryLutTable(UnaryOperation operation) {
     for (const auto &candidate : kH14ElementwiseTasks) {

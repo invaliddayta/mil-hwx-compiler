@@ -287,6 +287,7 @@ test-h13-parity: $(BUILD)/mil-hwxc
 .PHONY: test-h14-parity
 test-h14-parity: $(BUILD)/mil-hwxc
 	python3 research/generate_h14_templates.py --check
+	python3 research/mint_h14_chain_templates.py --emit-templates --check
 	python3 tests/test_h14_parity.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_fixture_programs.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_matvec_programs.py $(BUILD)/mil-hwxc

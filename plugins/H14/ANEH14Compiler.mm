@@ -559,6 +559,51 @@ static BOOL chainEpilogue(ANEGraphOperation *operation,
     return YES;
 }
 
+/// Matches a decoded multi-matvec chain: two producers back-to-back, or two
+/// producers with a shape-preserving decoded epilogue (relu or a
+/// lookup-table unary) folded between them. Sets *pattern and, for the
+/// lookup-table pattern, *unary. Weight resolution and the geometry lookup
+/// happen at emit time.
+static BOOL chainMatvecSequence(NSArray<ANEGraphOperation *> *operations,
+                                ane::h14::ChainPattern *pattern,
+                                ane::h14::UnaryOperation *unary) {
+    auto matvec = [](ANEGraphOperation *operation) {
+        NSString *name = operation.operationName;
+        return [name isEqualToString:@"matmul"] ||
+            [name isEqualToString:@"linear"];
+    };
+    if (operations.count == 2) {
+        if (!matvec(operations[0]) || !matvec(operations[1])) return NO;
+        *pattern = ane::h14::ChainPattern::MatvecMatvec;
+        return YES;
+    }
+    if (operations.count == 3) {
+        if (!matvec(operations[0]) || !matvec(operations[2])) return NO;
+        ANEGraphOperation *middle = operations[1];
+        ane::h14::UnaryOperation epilogue{};
+        uint16_t scale;
+        if (!chainEpilogue(middle, &epilogue, &scale) ||
+            [middle.operationName isEqualToString:@"mul"])
+            return NO;
+        // The epilogue must read the first producer's result and keep its
+        // fp16 shape, and the second producer must read the epilogue's
+        // result; the second producer's constant-weight check covers the
+        // remaining wiring.
+        ANEGraphValue *fed = middle.operands[@"x"].value;
+        if (fed != operations[0].results[0] ||
+            !tensor(operations[0].results[0], middle.results[0].type.shape))
+            return NO;
+        ANEGraphValue *secondFed = operations[2].operands[@"x"].value;
+        if (secondFed != middle.results[0]) return NO;
+        *pattern = [middle.operationName isEqualToString:@"relu"]
+            ? ane::h14::ChainPattern::MatvecReluMatvec
+            : ane::h14::ChainPattern::MatvecLutMatvec;
+        *unary = epilogue;
+        return YES;
+    }
+    return NO;
+}
+
 /// The decoded shapes a tensor may lower through: its literal NCHW geometry
 /// when spatial, and its channel-flattened form, which shares the physical
 /// 64-byte row layout the pipeline packs logical tensors into.
@@ -868,7 +913,7 @@ static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
                        NSURL *modelRoot, ANEDiagnosticEngine *diagnostics,
                        ane::h14::MatvecShape *shape,
                        NSData *__autoreleasing *weightsOut,
-                       NSData *__autoreleasing *biasOut) {
+                       NSData *__autoreleasing *biasOut, BOOL forChain) {
     BOOL linear = [operation.operationName isEqualToString:@"linear"];
     ANEGraphValue *x = operation.operands[@"x"].value;
     ANEGraphValue *y = linear ? operation.operands[@"weight"].value
@@ -903,7 +948,10 @@ static BOOL matvecPlan(ANEGraphOperation *operation, const ParityTarget &target,
     ane::h14::MatvecShape candidate{static_cast<std::uint32_t>(rows),
         static_cast<std::uint32_t>(reduction),
         static_cast<std::uint32_t>(columns)};
-    if (!ane::h14::supportsMatvecParity(target.generation, candidate))
+    // Inside a multi-matvec chain the minted template table is the envelope,
+    // so forChain callers skip the two-task matvec lookup.
+    if (!forChain &&
+        !ane::h14::supportsMatvecParity(target.generation, candidate))
         return reject(diagnostics, [NSString stringWithFormat:
             @"%@ matmul supports only the decoded geometries: rows 1, 2, 8, or 64 with reduction and columns each 256, 512, or 1024%@",
             target.name, target.generation == ane::h14::Generation::H14
@@ -1507,38 +1555,47 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     ANEGraphOperation *chainBiasAddOp = nil;
     ANEGraphValue *chainBiasValue = nil;
     ANEGraphOperation *chainEpilogueOp = nil;
+    ane::h14::ChainPattern chainPattern{};
+    ane::h14::UnaryOperation chainUnary{};
+    ane::h14::Program mintedProgram;
+    const BOOL mintedChain = chainSchedule &&
+        chainMatvecSequence(sourceOperations, &chainPattern, &chainUnary);
     if (chainSchedule) {
-        if (!chain || function.inputs.count > 2)
+        if (!chain || function.inputs.count > 2 ||
+            (mintedChain && function.inputs.count != 1))
             return reject(diagnostics,
                 @"H14 composed scheduling needs at least two operations and at most two boundary inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
         ANEGraphOperation *first = sourceOperations[0];
         BOOL firstMatvec = [first.operationName isEqualToString:@"matmul"] ||
                            [first.operationName isEqualToString:@"linear"];
-        if (sourceOperations.count == 2) {
-            ane::h14::UnaryOperation epilogueUnary;
-            uint16_t epilogueScale;
-            if (chainEpilogue(lastOperation, &epilogueUnary, &epilogueScale)) {
+        if (!mintedChain) {
+            if (sourceOperations.count == 2) {
+                ane::h14::UnaryOperation epilogueUnary;
+                uint16_t epilogueScale;
+                if (chainEpilogue(lastOperation, &epilogueUnary,
+                                  &epilogueScale)) {
+                    chainEpilogueOp = lastOperation;
+                } else if (firstMatvec &&
+                           matvecBiasAddPlan(lastOperation, first.results[0],
+                                             &chainBiasValue)) {
+                    chainBiasAddOp = lastOperation;
+                } else {
+                    return reject(diagnostics,
+                        @"h14.chain-unrepresentable-edge: only a final relu, lookup-table unary, scalar multiply, or constant matmul bias add has a decoded single-kernel fusion",
+                        lastOperation, @"h14.chain-unrepresentable-edge");
+                }
+            } else if (sourceOperations.count == 3 && firstMatvec &&
+                       matvecBiasAddPlan(sourceOperations[1], first.results[0],
+                                         &chainBiasValue) &&
+                       [lastOperation.operationName isEqualToString:@"relu"]) {
+                chainBiasAddOp = sourceOperations[1];
                 chainEpilogueOp = lastOperation;
-            } else if (firstMatvec &&
-                       matvecBiasAddPlan(lastOperation, first.results[0],
-                                         &chainBiasValue)) {
-                chainBiasAddOp = lastOperation;
             } else {
                 return reject(diagnostics,
-                    @"h14.chain-unrepresentable-edge: only a final relu, lookup-table unary, scalar multiply, or constant matmul bias add has a decoded single-kernel fusion",
-                    lastOperation, @"h14.chain-unrepresentable-edge");
+                    @"h14.chain-unrepresentable-edge: composed scheduling supports one producer followed by a decoded epilogue, matmul/linear followed by constant bias add (with optional relu), or a decoded multi-matvec chain",
+                    sourceOperations[0], @"h14.chain-unrepresentable-edge");
             }
-        } else if (sourceOperations.count == 3 && firstMatvec &&
-                   matvecBiasAddPlan(sourceOperations[1], first.results[0],
-                                     &chainBiasValue) &&
-                   [lastOperation.operationName isEqualToString:@"relu"]) {
-            chainBiasAddOp = sourceOperations[1];
-            chainEpilogueOp = lastOperation;
-        } else {
-            return reject(diagnostics,
-                @"h14.chain-unrepresentable-edge: composed scheduling supports one producer followed by a decoded epilogue, or matmul/linear followed by constant bias add (with optional relu)",
-                sourceOperations[0], @"h14.chain-unrepresentable-edge");
         }
         for (ANEGraphValue *input in function.inputs) {
             BOOL firstUse = NO;
@@ -1617,8 +1674,80 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         [dispatchPlan addObject:@0];
     }
 
+    if (mintedChain) {
+        NSData *payload = nil;
+        try {
+            ane::h14::MatvecShape firstShape, secondShape;
+            NSData *firstWeights = nil, *secondWeights = nil;
+            NSData *firstBias = nil, *secondBias = nil;
+            if (!matvecPlan(sourceOperations[0], target, modelRoot,
+                            diagnostics, &firstShape, &firstWeights,
+                            &firstBias, YES) ||
+                !matvecPlan(lastOperation, target, modelRoot, diagnostics,
+                            &secondShape, &secondWeights, &secondBias, YES))
+                return NO;
+            if (firstBias || secondBias)
+                return reject(diagnostics,
+                    @"h14.chain-unrepresentable-edge: minted multi-matvec chains carry no bias operand",
+                    lastOperation, @"h14.chain-unrepresentable-edge");
+            const std::uint8_t *table = nullptr;
+            std::vector<std::uint8_t> lut;
+            if (chainPattern == ane::h14::ChainPattern::MatvecLutMatvec) {
+                lut = ane::h14::unaryLutTable(chainUnary);
+                if (lut.empty())
+                    return reject(diagnostics,
+                        @"h14.chain-unrepresentable-edge: this unary operation carries no decoded lookup table",
+                        sourceOperations[1], @"h14.chain-unrepresentable-edge");
+                table = lut.data();
+            }
+            mintedProgram = ane::h14::encodeChainParity(chainPattern,
+                firstShape, secondShape, table,
+                static_cast<const std::uint8_t *>(firstWeights.bytes),
+                firstWeights.length,
+                static_cast<const std::uint8_t *>(secondWeights.bytes),
+                secondWeights.length);
+            if (hwx) {
+                payload = encodeHWX(mintedProgram, target.architecture, @[],
+                                    error);
+                if (!payload) return NO;
+            } else {
+                std::vector<std::uint8_t> anec =
+                    ane::h14::encodeANEC(mintedProgram);
+                payload = [NSData dataWithBytes:anec.data()
+                                         length:anec.size()];
+            }
+        } catch (const std::exception &exception) {
+            return reject(diagnostics,
+                [NSString stringWithUTF8String:exception.what()], lastOperation,
+                @"h14.chain-outside-envelope");
+        }
+        tensors[lastOperation.results[0].name] = @{
+            @"shape": lastOperation.results[0].type.shape,
+            @"logicalBytes": @(logicalBytes(lastOperation.results[0])),
+            @"role": @"output"};
+        NSMutableDictionary *record = [@{
+            @"file": [@"program-0." stringByAppendingString:format],
+            @"bytes": @(payload.length),
+            @"taskDescriptors": @(mintedProgram.taskCount),
+            @"encoder": @"composed-chain", @"operation": @"chain",
+            @"inputs": @[binding(function.inputs[0],
+                                 mintedProgram.inputs[0])],
+            @"constantInputs": @{},
+            @"outputs": @[binding(lastOperation.results[0],
+                                  mintedProgram.output)],
+            @"constantOffset": @(mintedProgram.constantOffsetBytes),
+            @"constantBytes": @(mintedProgram.constants.size()),
+            @"firstTaskBytes": @(mintedProgram.firstTaskBytes),
+        } mutableCopy];
+        if (chainPattern != ane::h14::ChainPattern::MatvecMatvec)
+            record[@"fused"] = @[sourceOperations[1].results[0].name];
+        [programRecords addObject:record];
+        [payloads addObject:payload];
+        [dispatchPlan addObject:@0];
+    }
 
-    for (ANEGraphOperation *operation in expChain ? @[] : sourceOperations) {
+    for (ANEGraphOperation *operation in
+         expChain || mintedChain ? @[] : sourceOperations) {
         NSString *name = operation.operationName;
         if (chainSchedule && operation == chainBiasAddOp) {
             [chainOpRecords addObject:@{
@@ -1695,7 +1824,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 code(target, @"outside-parity-envelope"));
         if (matvec) {
             if (!matvecPlan(operation, target, modelRoot, diagnostics,
-                            &matvecShape, &matvecWeights, &matvecBias)) return NO;
+                            &matvecShape, &matvecWeights, &matvecBias,
+                            NO)) return NO;
             if (chainSchedule && chainBiasAddOp) {
                 if (matvecBias)
                     return reject(diagnostics,
@@ -1874,117 +2004,130 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
             return reject(diagnostics,
                 @"H14 first operation bindings differ from the function inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
-        NSMutableArray<NSString *> *fusedConsumers = [NSMutableArray array];
-        ane::h14::Program combined;
-        NSData *combinedPayload = nil;
-        try {
-            for (NSUInteger index = 1; index < chainOpRecords.count; ++index) {
-                NSDictionary *consumer = chainOpRecords[index];
-                NSDictionary *producer = chainOpRecords[index - 1];
-                NSMutableArray<NSString *> *runtimeInputs = [NSMutableArray array];
-                for (NSDictionary *item in consumer[@"inputs"])
-                    if (!item[@"binding"]) [runtimeInputs addObject:item[@"name"]];
-                if (runtimeInputs.count != 1 ||
-                    ![runtimeInputs.firstObject isEqualToString:producer[@"result"]])
-                    return reject(diagnostics,
-                        @"h14.chain-unrepresentable-edge: composed scheduling covers a linear producer-consumer path, and this operation does not consume the previous operation's result",
-                        lastOperation, @"h14.chain-unrepresentable-edge");
-                if ([consumer[@"operation"] isEqualToString:@"add-bias"]) {
-                    [fusedConsumers addObject:consumer[@"result"]];
-                    continue;
-                }
-                const NSString *encoder = producer[@"encoder"];
-                NSString *consumerName = consumer[@"operation"];
-                if ([consumerName isEqualToString:@"relu"]) {
-                    if ([encoder isEqualToString:@"apple-parity-matvec"])
-                        ane::h14::fuseMatmulPostOperation(chainPrograms[0],
-                            ane::h14::PostOperation::Relu);
-                    else if ([encoder isEqualToString:@"apple-parity-conv"])
-                        ane::h14::fuseConvPostOperation(chainPrograms[0],
-                            ane::h14::PostOperation::Relu);
-                    else if ([encoder isEqualToString:@"h14-oracle-parity"])
-                        ane::h14::fuseElementwisePostOperation(chainPrograms[0],
-                            ane::h14::PostOperation::Relu);
-                    else
+        if (mintedChain) {
+            taskRecords = [NSMutableArray
+                arrayWithCapacity:mintedProgram.taskCount];
+            NSString *producerOperation =
+                sourceOperations[0].operationName;
+            for (NSUInteger index = 0; index < mintedProgram.taskCount;
+                 ++index)
+                [taskRecords addObject:@{@"index": @(index),
+                    @"operation": producerOperation}];
+            scratch = @{@"bytes": @0, @"regions": @{}};
+        } else {
+            NSMutableArray<NSString *> *fusedConsumers = [NSMutableArray array];
+            ane::h14::Program combined;
+            NSData *combinedPayload = nil;
+            try {
+                for (NSUInteger index = 1; index < chainOpRecords.count; ++index) {
+                    NSDictionary *consumer = chainOpRecords[index];
+                    NSDictionary *producer = chainOpRecords[index - 1];
+                    NSMutableArray<NSString *> *runtimeInputs = [NSMutableArray array];
+                    for (NSDictionary *item in consumer[@"inputs"])
+                        if (!item[@"binding"]) [runtimeInputs addObject:item[@"name"]];
+                    if (runtimeInputs.count != 1 ||
+                        ![runtimeInputs.firstObject isEqualToString:producer[@"result"]])
                         return reject(diagnostics,
-                            @"h14.chain-unrepresentable-edge: this producer encoding carries no decoded post-operation field",
+                            @"h14.chain-unrepresentable-edge: composed scheduling covers a linear producer-consumer path, and this operation does not consume the previous operation's result",
                             lastOperation, @"h14.chain-unrepresentable-edge");
-                } else {
-                    if (![encoder isEqualToString:@"apple-parity-matvec"])
-                        return reject(diagnostics,
-                            @"h14.chain-unrepresentable-edge: only the matvec producer carries a decoded lookup-table or output-scale epilogue",
-                            lastOperation, @"h14.chain-unrepresentable-edge");
-                    if (consumer[@"scaleBits"])
-                        ane::h14::fuseMatmulOutputScale(chainPrograms[0],
-                            [consumer[@"scaleBits"] unsignedShortValue]);
-                    else {
-                        const auto unaryOp = static_cast<ane::h14::UnaryOperation>(
-                            [consumer[@"unaryOperation"] unsignedCharValue]);
-                        const std::vector<std::uint8_t> table =
-                            ane::h14::unaryLutTable(unaryOp);
-                        if (table.empty())
-                            return reject(diagnostics,
-                                @"h14.chain-unrepresentable-edge: this unary operation carries no decoded lookup table",
-                                lastOperation, @"h14.chain-unrepresentable-edge");
-                        ane::h14::fuseMatmulLutPostOperation(chainPrograms[0],
-                            table.data());
-                        // Apple's exp LUT evaluates 2^x, so unary_exp and
-                        // chain_exp_d4 pre-scale by fp16(log2(e)) = 0x3dc5.
-                        if (unaryOp == ane::h14::UnaryOperation::Exponential)
-                            ane::h14::fuseMatmulOutputScale(chainPrograms[0],
-                                0x3dc5u);
+                    if ([consumer[@"operation"] isEqualToString:@"add-bias"]) {
+                        [fusedConsumers addObject:consumer[@"result"]];
+                        continue;
                     }
+                    const NSString *encoder = producer[@"encoder"];
+                    NSString *consumerName = consumer[@"operation"];
+                    if ([consumerName isEqualToString:@"relu"]) {
+                        if ([encoder isEqualToString:@"apple-parity-matvec"])
+                            ane::h14::fuseMatmulPostOperation(chainPrograms[0],
+                                ane::h14::PostOperation::Relu);
+                        else if ([encoder isEqualToString:@"apple-parity-conv"])
+                            ane::h14::fuseConvPostOperation(chainPrograms[0],
+                                ane::h14::PostOperation::Relu);
+                        else if ([encoder isEqualToString:@"h14-oracle-parity"])
+                            ane::h14::fuseElementwisePostOperation(chainPrograms[0],
+                                ane::h14::PostOperation::Relu);
+                        else
+                            return reject(diagnostics,
+                                @"h14.chain-unrepresentable-edge: this producer encoding carries no decoded post-operation field",
+                                lastOperation, @"h14.chain-unrepresentable-edge");
+                    } else {
+                        if (![encoder isEqualToString:@"apple-parity-matvec"])
+                            return reject(diagnostics,
+                                @"h14.chain-unrepresentable-edge: only the matvec producer carries a decoded lookup-table or output-scale epilogue",
+                                lastOperation, @"h14.chain-unrepresentable-edge");
+                        if (consumer[@"scaleBits"])
+                            ane::h14::fuseMatmulOutputScale(chainPrograms[0],
+                                [consumer[@"scaleBits"] unsignedShortValue]);
+                        else {
+                            const auto unaryOp =
+                                static_cast<ane::h14::UnaryOperation>(
+                                    [consumer[@"unaryOperation"] unsignedCharValue]);
+                            const std::vector<std::uint8_t> table =
+                                ane::h14::unaryLutTable(unaryOp);
+                            if (table.empty())
+                                return reject(diagnostics,
+                                    @"h14.chain-unrepresentable-edge: this unary operation carries no decoded lookup table",
+                                    lastOperation, @"h14.chain-unrepresentable-edge");
+                            ane::h14::fuseMatmulLutPostOperation(chainPrograms[0],
+                                table.data());
+                            // Apple's exp LUT evaluates 2^x, so unary_exp and
+                            // chain_exp_d4 pre-scale by fp16(log2(e)) = 0x3dc5.
+                            if (unaryOp == ane::h14::UnaryOperation::Exponential)
+                                ane::h14::fuseMatmulOutputScale(chainPrograms[0],
+                                    0x3dc5u);
+                        }
+                    }
+                    [fusedConsumers addObject:consumer[@"result"]];
                 }
-                [fusedConsumers addObject:consumer[@"result"]];
+                combined = ane::h14::composePrograms(chainPrograms);
+                if (hwx) {
+                    combinedPayload = encodeHWX(combined, target.architecture, @[],
+                                                error);
+                    if (!combinedPayload) return NO;
+                } else {
+                    std::vector<std::uint8_t> anec = ane::h14::encodeANEC(combined);
+                    combinedPayload = [NSData dataWithBytes:anec.data()
+                                                     length:anec.size()];
+                }
+            } catch (const std::exception &exception) {
+                return reject(diagnostics,
+                    [NSString stringWithUTF8String:exception.what()], lastOperation,
+                    @"h14.chain-outside-envelope");
             }
-            combined = ane::h14::composePrograms(chainPrograms);
-            if (hwx) {
-                combinedPayload = encodeHWX(combined, target.architecture, @[],
-                                            error);
-                if (!combinedPayload) return NO;
-            } else {
-                std::vector<std::uint8_t> anec = ane::h14::encodeANEC(combined);
-                combinedPayload = [NSData dataWithBytes:anec.data()
-                                                 length:anec.size()];
+            taskRecords = [NSMutableArray arrayWithCapacity:combined.taskCount];
+            NSString *producerOperation = chainOpRecords.firstObject[@"operation"];
+            for (NSUInteger index = 0; index < combined.taskCount; ++index)
+                [taskRecords addObject:@{@"index": @(index),
+                    @"operation": producerOperation}];
+            scratch = @{@"bytes": @0, @"regions": @{}};
+            for (NSUInteger index = 0; index + 1 < chainOpRecords.count; ++index) {
+                NSString *name = chainOpRecords[index][@"result"];
+                [tensors removeObjectForKey:name];
+                [intermediates removeObject:name];
             }
-        } catch (const std::exception &exception) {
-            return reject(diagnostics,
-                [NSString stringWithUTF8String:exception.what()], lastOperation,
-                @"h14.chain-outside-envelope");
+            NSMutableDictionary *fusedOutput =
+                [chainOpRecords.firstObject[@"outputs"][0] mutableCopy];
+            fusedOutput[@"name"] = chainOpRecords.lastObject[@"result"];
+            [fusedOutput removeObjectForKey:@"role"];
+            NSMutableDictionary *combinedRecord = [@{
+                @"file": [@"program-0." stringByAppendingString:format],
+                @"bytes": @(combinedPayload.length),
+                @"taskDescriptors": @(combined.taskCount),
+                @"encoder": @"composed-chain", @"operation": @"chain",
+                @"inputs": boundaryInputs, @"constantInputs": @{},
+                @"outputs": @[fusedOutput],
+                @"constantOffset": @(combined.constantOffsetBytes),
+                @"constantBytes": @(combined.constants.size()),
+                @"firstTaskBytes": @(combined.firstTaskBytes),
+            } mutableCopy];
+            if (fusedConsumers.count) combinedRecord[@"fused"] = fusedConsumers;
+            [programRecords removeAllObjects];
+            [programRecords addObject:combinedRecord];
+            [payloads removeAllObjects];
+            [payloads addObject:combinedPayload];
+            [dispatchPlan removeAllObjects];
+            [dispatchPlan addObject:@0];
         }
-        taskRecords = [NSMutableArray arrayWithCapacity:combined.taskCount];
-        NSString *producerOperation = chainOpRecords.firstObject[@"operation"];
-        for (NSUInteger index = 0; index < combined.taskCount; ++index)
-            [taskRecords addObject:@{@"index": @(index),
-                @"operation": producerOperation}];
-        scratch = @{@"bytes": @0, @"regions": @{}};
-        for (NSUInteger index = 0; index + 1 < chainOpRecords.count; ++index) {
-            NSString *name = chainOpRecords[index][@"result"];
-            [tensors removeObjectForKey:name];
-            [intermediates removeObject:name];
-        }
-        NSMutableDictionary *fusedOutput =
-            [chainOpRecords.firstObject[@"outputs"][0] mutableCopy];
-        fusedOutput[@"name"] = chainOpRecords.lastObject[@"result"];
-        [fusedOutput removeObjectForKey:@"role"];
-        NSMutableDictionary *combinedRecord = [@{
-            @"file": [@"program-0." stringByAppendingString:format],
-            @"bytes": @(combinedPayload.length),
-            @"taskDescriptors": @(combined.taskCount),
-            @"encoder": @"composed-chain", @"operation": @"chain",
-            @"inputs": boundaryInputs, @"constantInputs": @{},
-            @"outputs": @[fusedOutput],
-            @"constantOffset": @(combined.constantOffsetBytes),
-            @"constantBytes": @(combined.constants.size()),
-            @"firstTaskBytes": @(combined.firstTaskBytes),
-        } mutableCopy];
-        if (fusedConsumers.count) combinedRecord[@"fused"] = fusedConsumers;
-        [programRecords removeAllObjects];
-        [programRecords addObject:combinedRecord];
-        [payloads removeAllObjects];
-        [payloads addObject:combinedPayload];
-        [dispatchPlan removeAllObjects];
-        [dispatchPlan addObject:@0];
     }
     NSMutableDictionary *manifest = [@{
         @"schema": [NSString stringWithFormat:@"mil-hwxc.%@-anec-package.v1",
