@@ -542,17 +542,17 @@ static BOOL chainEpilogue(ANEGraphOperation *operation,
     BOOL leaky = [name isEqualToString:@"leaky_relu"];
     BOOL elu = [name isEqualToString:@"elu"];
     BOOL gelu = [name isEqualToString:@"gelu"];
-    BOOL rsqrt = [name isEqualToString:@"rsqrt"];
-    float epsilon = 0.0f, alpha = 0.0f;
-    if (operation.arguments.count != (leaky || elu || gelu || rsqrt ? 2u : 1u) ||
+    // rsqrt requires NE 0xd04=0x121c08 and epsilon word 0xd0c=0x11 (fp16 1e-6),
+    // which fuseMatmulLutPostOperation's 0xd04 |= 0x20000 LUT path does not encode.
+    if ([name isEqualToString:@"rsqrt"]) return NO;
+    float alpha = 0.0f;
+    if (operation.arguments.count != (leaky || elu || gelu ? 2u : 1u) ||
         (leaky && (!fp32Attribute(operation.arguments[@"alpha"], &alpha) ||
                    fp16Bits(alpha) != 0x3000)) ||
         (elu && (!fp32Attribute(operation.arguments[@"alpha"], &alpha) ||
                  fp16Bits(alpha) != 0x3c00)) ||
         (gelu && !geluEncoding(stringArgument(operation.arguments[@"mode"]),
-                               &encoding)) ||
-        (rsqrt && (!fp32Attribute(operation.arguments[@"epsilon"], &epsilon) ||
-                   epsilon != 1e-6f)))
+                               &encoding)))
         return NO;
     if (ane::h14::unaryLutTable(encoding).empty()) return NO;
     *unary = encoding;
@@ -1823,16 +1823,21 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                         ane::h14::fuseMatmulOutputScale(chainPrograms[0],
                             [consumer[@"scaleBits"] unsignedShortValue]);
                     else {
+                        const auto unaryOp = static_cast<ane::h14::UnaryOperation>(
+                            [consumer[@"unaryOperation"] unsignedCharValue]);
                         const std::vector<std::uint8_t> table =
-                            ane::h14::unaryLutTable(
-                                static_cast<ane::h14::UnaryOperation>(
-                                    [consumer[@"unaryOperation"] unsignedCharValue]));
+                            ane::h14::unaryLutTable(unaryOp);
                         if (table.empty())
                             return reject(diagnostics,
                                 @"h14.chain-unrepresentable-edge: this unary operation carries no decoded lookup table",
                                 lastOperation, @"h14.chain-unrepresentable-edge");
                         ane::h14::fuseMatmulLutPostOperation(chainPrograms[0],
                             table.data());
+                        // Apple's exp LUT evaluates 2^x, so unary_exp and
+                        // chain_exp_d4 pre-scale by fp16(log2(e)) = 0x3dc5.
+                        if (unaryOp == ane::h14::UnaryOperation::Exponential)
+                            ane::h14::fuseMatmulOutputScale(chainPrograms[0],
+                                0x3dc5u);
                     }
                 }
                 [fusedConsumers addObject:consumer[@"result"]];
