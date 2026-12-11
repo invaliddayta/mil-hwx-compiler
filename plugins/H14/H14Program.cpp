@@ -909,6 +909,19 @@ Program encodeExpScaledChainParity(std::uint32_t channels) {
 
 namespace {
 
+std::uint32_t normL2Mask(std::uint32_t units) {
+    const std::uint32_t pages = (units + 0x7fffu) / 0x8000u;
+    if (pages == 0 || pages >= 32)
+        throw std::invalid_argument("H14 normalization L2 page mask overflows");
+    return (std::uint32_t(1) << pages) - 1u;
+}
+
+std::uint32_t ceilLog2U32(std::uint32_t value) {
+    std::uint32_t shift = 0;
+    while ((std::uint32_t(1) << shift) < value) ++shift;
+    return shift;
+}
+
 std::uint32_t fp32Bits(float value) {
     std::uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -1031,7 +1044,141 @@ Program genericReduceProgram(NormOperation operation, NormShape shape) {
     return program;
 }
 
-} // namespace
+void setH14TaskHeaderWord(std::vector<std::uint8_t> &stream, std::uint32_t task,
+                          std::size_t wordIndex, std::uint32_t value) {
+    const auto span = h14TaskSpan(stream, task);
+    if (wordIndex >= 8 || span.second < 32)
+        throw std::logic_error("H14 task header word index out of range");
+    storeLE32(stream, span.first + wordIndex * sizeof(std::uint32_t), value);
+}
+
+void setH14TaskRegister(std::vector<std::uint8_t> &stream, std::uint32_t task,
+                        std::uint32_t address, std::uint32_t value) {
+    const auto span = h14TaskSpan(stream, task);
+    const auto offset = h14RegisterOffset(stream, span.first, span.second,
+                                          address);
+    storeLE32(stream, offset, value);
+}
+
+/// Generic H14 normalization covers every {c, 1, 1} -> {c, 1, 1} surface
+/// (keepDims=true, 16 <= c <= 16384, c % 16 == 0) across the three families
+/// whose 7 decoded templates (c in {64..4096}) interpolate bit-exactly from
+/// their c=512 base stream: LayerNorm (axisMask 0x02 and 0x0e) and Softmax
+/// (axisMask 0x02).
+bool genericNormShape(NormOperation operation, NormShape shape) {
+    if (!shape.keepDims || !sameShape(shape.input, shape.output)) return false;
+    if (shape.input.height != 1 || shape.input.width != 1) return false;
+    const std::uint32_t channels = shape.input.channels;
+    if (channels < 16 || channels > 16384 || (channels % 16) != 0) return false;
+    const bool supportedFamily =
+        (operation == NormOperation::LayerNorm &&
+         (shape.axisMask == 0x02u || shape.axisMask == 0x0eu)) ||
+        (operation == NormOperation::Softmax && shape.axisMask == 0x02u);
+    if (!supportedFamily) return false;
+    const NormShape base{{512, 1, 1}, {512, 1, 1}, shape.axisMask, true};
+    return normTemplate(operation, base) != nullptr;
+}
+
+Program genericNormProgram(NormOperation operation, NormShape shape) {
+    const NormShape baseShape{{512, 1, 1}, {512, 1, 1}, shape.axisMask, true};
+    const auto *source = normTemplate(operation, baseShape);
+    if (!source)
+        throw std::invalid_argument(
+            "H14 normalization lacks the decoded c512 base template");
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t udw = (c * 9u) / 2048u;
+    const std::uint32_t invC = fp32Bits(1.0f / static_cast<float>(c));
+    Program program = streamProgram(source->text, source->textWords,
+                                    source->taskCount,
+                                    source->programRecordCount, udw);
+    auto &stream = program.taskStream;
+    if (operation == NormOperation::LayerNorm && shape.axisMask == 0x02u) {
+        const std::uint32_t mask = normL2Mask(c * 2u + 0x40u);
+        const std::uint32_t r30 = std::clamp(ceilLog2U32(c), 4u, 9u);
+        setH14TaskHeaderWord(stream, 0, 1, udw);
+        setH14TaskHeaderWord(stream, 0, 6, mask);
+        setH14TaskRegister(stream, 0, 0x00c, c);
+        setH14TaskRegister(stream, 0, 0x010, c);
+        setH14TaskRegister(stream, 0, 0x508, c * 2u + 0x40u);
+        setH14TaskRegister(stream, 0, 0x510, c * 16u + 0x20u);
+        setH14TaskRegister(stream, 0, 0x514, c * 16u);
+        setH14TaskRegister(stream, 0, 0x518, c * 16u);
+        for (std::uint32_t task = 1; task <= 3; ++task) {
+            setH14TaskHeaderWord(stream, task, 6, mask);
+            setH14TaskRegister(stream, task, 0x000, 0x10000u | c);
+            setH14TaskRegister(stream, task, 0x014, 0x10000u | c);
+            setH14TaskRegister(stream, task, 0x030, r30);
+        }
+        setH14TaskRegister(stream, 1, 0x90c, invC);
+        setH14TaskRegister(stream, 2, 0x90c, invC);
+        setH14TaskHeaderWord(stream, 4, 1, (c * 15u) / 8192u);
+        setH14TaskRegister(stream, 4, 0x00c, c);
+        setH14TaskRegister(stream, 4, 0x010, c);
+        setH14TaskRegister(stream, 4, 0x534, c * 2u + 0x40u);
+        program.scratchDescriptorWord = 0;
+    } else if (operation == NormOperation::LayerNorm &&
+               shape.axisMask == 0x0eu) {
+        const std::uint32_t mask = normL2Mask(c * 16u + 0x60u);
+        setH14TaskHeaderWord(stream, 0, 1, (c * 15u) / 8192u);
+        setH14TaskHeaderWord(stream, 0, 6, mask);
+        setH14TaskRegister(stream, 0, 0x000, (c << 16) | 1u);
+        setH14TaskRegister(stream, 0, 0x014, (c << 16) | 1u);
+        setH14TaskRegister(stream, 0, 0x90c, invC);
+        setH14TaskHeaderWord(stream, 1, 6, mask);
+        setH14TaskRegister(stream, 1, 0x000, (c << 16) | 1u);
+        setH14TaskRegister(stream, 1, 0x014, (c << 16) | 1u);
+        setH14TaskRegister(stream, 1, 0x02c, c);
+        setH14TaskRegister(stream, 1, 0x90c, invC);
+        setH14TaskHeaderWord(stream, 2, 1, udw);
+        setH14TaskRegister(stream, 2, 0x00c, c);
+        setH14TaskRegister(stream, 2, 0x010, c);
+        setH14TaskRegister(stream, 2, 0x510, c * 16u + 0x20u);
+        setH14TaskRegister(stream, 2, 0x514, c * 16u);
+        setH14TaskRegister(stream, 2, 0x518, c * 16u);
+        setH14TaskRegister(stream, 2, 0x534, c * 16u + 0x60u);
+        program.scratchDescriptorWord = c * 64u;
+    } else if (operation == NormOperation::Softmax &&
+               shape.axisMask == 0x02u) {
+        const std::uint32_t maskHi = normL2Mask(c * 18u + 0x10u);
+        const std::uint32_t maskLo = normL2Mask(c * 16u);
+        setH14TaskHeaderWord(stream, 0, 1, udw);
+        setH14TaskHeaderWord(stream, 0, 6, maskHi);
+        setH14TaskRegister(stream, 0, 0x00c, c);
+        setH14TaskRegister(stream, 0, 0x028, (c << 16) | 0x4001u);
+        setH14TaskRegister(stream, 0, 0x508, c * 18u + 0x10u);
+        setH14TaskRegister(stream, 0, 0x510, c * 16u);
+        setH14TaskRegister(stream, 0, 0x514, c * 16u);
+        setH14TaskRegister(stream, 0, 0x518, c * 16u);
+        setH14TaskHeaderWord(stream, 1, 1, c / 2048u);
+        setH14TaskHeaderWord(stream, 1, 6, maskHi);
+        setH14TaskRegister(stream, 1, 0x00c, c);
+        setH14TaskRegister(stream, 1, 0x010, c);
+        setH14TaskRegister(stream, 1, 0x508, c * 18u + 0x10u);
+        setH14TaskRegister(stream, 1, 0x534, c * 16u + 0x10u);
+        setH14TaskHeaderWord(stream, 2, 1, (c * 3u) / 4096u);
+        setH14TaskHeaderWord(stream, 2, 6, maskLo);
+        setH14TaskRegister(stream, 2, 0x000, 0x10000u | c);
+        setH14TaskRegister(stream, 2, 0x014, 0x10000u | c);
+        setH14TaskRegister(stream, 2, 0x508, c * 16u + 0x10u);
+        setH14TaskHeaderWord(stream, 3, 1, c / 2048u);
+        setH14TaskHeaderWord(stream, 3, 6, maskLo);
+        setH14TaskRegister(stream, 3, 0x00c, c);
+        setH14TaskHeaderWord(stream, 4, 1, (c * 15u) / 8192u);
+        setH14TaskRegister(stream, 4, 0x00c, c);
+        setH14TaskRegister(stream, 4, 0x010, c);
+        setH14TaskRegister(stream, 4, 0x534, c * 16u + 0x10u);
+        program.scratchDescriptorWord = 0;
+    } else {
+        throw std::invalid_argument(
+            "H14 normalization geometry is outside the decoded parity envelope");
+    }
+    program.constants = normConstants(source->constants, source->constantBytes);
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+}  // namespace
 
 bool supportsNormParity(NormOperation operation, NormShape shape,
                         std::uint16_t epsilonBits) {
@@ -1039,26 +1186,34 @@ bool supportsNormParity(NormOperation operation, NormShape shape,
         !isPositiveFiniteFp16(epsilonBits))
         return false;
     return normTemplate(operation, shape) != nullptr ||
-           genericReduceShape(operation, shape);
+           genericReduceShape(operation, shape) ||
+           genericNormShape(operation, shape);
 }
 
 Program encodeNormParity(NormOperation operation, NormShape shape,
                          std::uint16_t epsilonBits) {
-    const auto *source = normTemplate(operation, shape);
-    if (!source) {
-        if (genericReduceShape(operation, shape))
-            return genericReduceProgram(operation, shape);
-        throw std::invalid_argument(
-            "H14 normalization geometry is outside the decoded parity envelope");
-    }
     if (operation == NormOperation::LayerNorm &&
         !isPositiveFiniteFp16(epsilonBits))
         throw std::invalid_argument(
             "H14 layer_norm epsilon must be a positive finite fp16 value");
-    Program program = streamProgram(source->text, source->textWords,
-                                    source->taskCount,
-                                    source->programRecordCount,
-                                    source->unresolvedDescriptorWord);
+    Program program;
+    if (const auto *source = normTemplate(operation, shape)) {
+        program = streamProgram(source->text, source->textWords,
+                                source->taskCount, source->programRecordCount,
+                                source->unresolvedDescriptorWord);
+        program.constants = normConstants(source->constants,
+                                          source->constantBytes);
+        program.scratchDescriptorWord = source->scratchDescriptorWord;
+        program.inputs = {elementwiseTensor(5, source->input)};
+        program.output = elementwiseTensor(4, source->output);
+    } else if (genericReduceShape(operation, shape)) {
+        program = genericReduceProgram(operation, shape);
+    } else if (genericNormShape(operation, shape)) {
+        program = genericNormProgram(operation, shape);
+    } else {
+        throw std::invalid_argument(
+            "H14 normalization geometry is outside the decoded parity envelope");
+    }
     if (operation == NormOperation::LayerNorm && epsilonBits != 0x00a8u) {
         std::size_t matchedOffset = 0;
         std::size_t matches = 0;
@@ -1078,10 +1233,6 @@ Program encodeNormParity(NormOperation operation, NormShape shape,
         storeLE32(program.taskStream, matchedOffset,
                   0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
     }
-    program.constants = normConstants(source->constants, source->constantBytes);
-    program.scratchDescriptorWord = source->scratchDescriptorWord;
-    program.inputs = {elementwiseTensor(5, source->input)};
-    program.output = elementwiseTensor(4, source->output);
     return program;
 }
 

@@ -237,18 +237,18 @@ def main() -> int:
         ("non-channel axis=2", reduce_mil("reduce_sum", [1, 768, 1, 1], [1, 768, 1, 1], [2], True), "H14", "h14.norm-outside-envelope"),
         ("non-channel axis=3", reduce_mil("reduce_mean", [1, 768, 1, 1], [1, 768, 1, 1], [3], True), "H14", "h14.norm-outside-envelope"),
         ("wrong output [1,2,1,1]", reduce_mil("reduce_max", [1, 768, 1, 1], [1, 2, 1, 1], [1], True), "H14", "h14.norm-outside-envelope"),
-        ("softmax c=768 refused", (
+        ("softmax spatial [1,768,4,4] refused", (
             'program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
-            '  func main<ios18>(tensor<fp16, [1, 768, 1, 1]> x) {\n'
+            '  func main<ios18>(tensor<fp16, [1, 768, 4, 4]> x) {\n'
             '    int32 ax = const()[name = string("ax"), val = int32(1)];\n'
-            '    tensor<fp16, [1, 768, 1, 1]> y = softmax(x = x, axis = ax)[name = string("y")];\n'
+            '    tensor<fp16, [1, 768, 4, 4]> y = softmax(x = x, axis = ax)[name = string("y")];\n'
             '  } -> (y);\n}\n'
         ), "H14", "h14.norm-outside-envelope"),
-        ("layer_norm c=768 refused", (
+        ("layer_norm spatial [1,768,4,4] refused", (
             'program(1.3)\n[buildInfo = dict<string, string>({})]\n{\n'
-            '  func main<ios18>(tensor<fp16, [1, 768, 1, 1]> x) {\n'
+            '  func main<ios18>(tensor<fp16, [1, 768, 4, 4]> x) {\n'
             '    tensor<int32, [1]> ax = const()[name = string("ax"), val = tensor<int32, [1]>([1])];\n'
-            '    tensor<fp16, [1, 768, 1, 1]> y = layer_norm(x = x, axes = ax, epsilon = fp32(1e-5))[name = string("y")];\n'
+            '    tensor<fp16, [1, 768, 4, 4]> y = layer_norm(x = x, axes = ax, epsilon = fp32(1e-5))[name = string("y")];\n'
             '  } -> (y);\n}\n'
         ), "H14", "h14.norm-outside-envelope"),
         ("H17 reduce_sum refused", reduce_mil("reduce_sum", [1, 768, 1, 1], [1, 1, 1, 1], [1], True), "H17", "h17.outside-parity-envelope"),
