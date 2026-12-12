@@ -1981,6 +1981,10 @@ Program genericLastAxisReduceProgram(const OracleNormTemplate &anchor,
     const std::uint32_t w = shape.input.width;
     const std::uint32_t r514 = w == 64u ? c * 0x80u : c * 0x40u;
     const std::uint32_t r510 = r514 + peNormBankPad(r514);
+    // r534 is a bank-quarter-scaled copy of r510 on w=128. Both relations are
+    // measured, not fitted: r534 == r510 in the decoded {1,1,64}, {8,1,64},
+    // and {64,1,64} oracles, and r534 == 4 * r510 in the decoded {1,1,128}
+    // (0x40 -> 0x100) and {8,1,128} (0x210 -> 0x840) oracles.
     const std::uint32_t r534 = w == 64u ? r510 : r510 * 4u;
 
     const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);

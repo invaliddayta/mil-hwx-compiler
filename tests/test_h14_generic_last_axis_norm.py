@@ -302,9 +302,26 @@ def verify_softmax_c1w(compiler: pathlib.Path, tmp: pathlib.Path) -> int:
     return len(cases)
 
 
+# Task-0 registers of the decoded single-task {C,1,W} axis-3 reduce oracles in
+# H14NormTemplates.inc, read straight out of the template streams (not derived
+# from the compiler's patch formulas). They pin the r534 scaling law at five
+# measured points: r534 == r510 on w=64 at c=1, 8, and 64, and r534 == 4 * r510
+# on w=128 at both c=1 and c=8 -- the 4x is measured at two channel counts, not
+# a uniform guess applied to every non-64 width.
+REDUCE_ORACLE_TASK0_REGS = {
+    (1, 64): (0x0080, 0x0080),
+    (8, 64): (0x0420, 0x0420),
+    (64, 64): (0x2020, 0x2020),
+    (1, 128): (0x0040, 0x0100),
+    (8, 128): (0x0210, 0x0840),
+}
+
+
 def verify_reduce_c1w(compiler: pathlib.Path, tmp: pathlib.Path) -> int:
     count = 0
-    cases = [(c, 64) for c in (16, 24, 32, 40, 48, 56)] + [(c, 128) for c in (16, 24, 32)]
+    cases = [(c, 64) for c in (8, 16, 24, 32, 40, 48, 56, 64)] + [
+        (c, 128) for c in (8, 16, 24, 32)
+    ]
     for op in ("reduce_sum", "reduce_mean", "reduce_max"):
         for c, w in cases:
             mil = make_reduce_mil(op, [1, c, 1, w], [1, c, 1, 1], [3], True)
@@ -325,9 +342,28 @@ def verify_reduce_c1w(compiler: pathlib.Path, tmp: pathlib.Path) -> int:
             r510 = r514 + pe_bank_pad(r514)
             r534 = r510 if w == 64 else r510 * 4
             assert r0[0x00C] == c and r0[0x010] == c
-            assert r0[0x510] == r510
             assert r0[0x514] == r514 and r0[0x518] == r514
+            if (c, w) in REDUCE_ORACLE_TASK0_REGS:
+                oracle_r510, oracle_r534 = REDUCE_ORACLE_TASK0_REGS[(c, w)]
+                assert r0[0x510] == oracle_r510 and r0[0x534] == oracle_r534
+            assert r0[0x510] == r510
             assert r0[0x534] == r534
+            count += 1
+
+        # The {1,1,W} shapes compile through the exact-template path rather
+        # than the generic anchor; their decoded oracles are the c=1
+        # measurement of the r534 law asserted above.
+        for c, w in ((1, 64), (1, 128)):
+            mil = make_reduce_mil(op, [1, c, 1, w], [1, c, 1, 1], [3], True)
+            work = tmp / f"red_{op}_c{c}_w{w}"
+            work.mkdir()
+            p_a, d_a = run_compile(compiler, mil, "H14", "anec", work)
+            assert p_a.returncode == 0, f"{op} {c}x1x{w} ANEC failed: {p_a.stderr}"
+            tc, stream = parse_anec((d_a / "program-0.anec").read_bytes())
+            assert tc == 1
+            r0 = decode_h14_regs(split_h14_tasks(stream)[0])
+            oracle_r510, oracle_r534 = REDUCE_ORACLE_TASK0_REGS[(c, w)]
+            assert r0[0x510] == oracle_r510 and r0[0x534] == oracle_r534
             count += 1
     return count
 
