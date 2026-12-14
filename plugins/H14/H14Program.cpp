@@ -574,8 +574,8 @@ void patchH14TaskRegister(std::vector<std::uint8_t> &stream, std::size_t offset,
 /// Conservative single-tile PE L2 SRAM ceiling (528.5 KiB, strictly below
 /// Apple's decoded 1-task high-water mark of 0x93040 on 3x224x224) and uniform
 /// upper channel ceiling shared across all generic elementwise families:
-///   - Broadcast binary (8x8): C <= 4096 (Scalar111/Spatial1HW) or C <= 3744 (ChannelC11) via r534 <= 0x84200
-///   - Broadcast binary (16x16): C <= 1024 (Scalar111/Spatial1HW) or C <= 992 (ChannelC11) via r534 <= 0x84200
+///   - Broadcast binary (8x8): C <= 4224 (Scalar111/Spatial1HW) or C <= 3744 (ChannelC11) via r534 <= 0x84200
+///   - Broadcast binary (16x16): C <= 1040 (Scalar111/Spatial1HW) or C <= 1024 (ChannelC11) via r534 <= 0x84200
 ///   - Spatial scalar (8x8): C <= 4224; (16x16): C <= 1056 via r534 <= 0x84200
 ///   - Channel {C, 1, 1} scalar: C <= 16384
 constexpr std::uint64_t maxSingleTilePeL2Bytes = 0x84200u;

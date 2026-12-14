@@ -175,6 +175,14 @@ def verify_broadcast(compiler: pathlib.Path, tmp: pathlib.Path) -> int:
                     ("1hw", (1, hw, hw)),
                 ):
                     cases.append((op, mode, (c, hw, hw), operand))
+        # Pin exact admitted r534 <= 0x84200 channel maxima for every broadcast mode
+        cases.extend([
+            (op, "111", (4224, 8, 8), (1, 1, 1)),
+            (op, "c11", (3744, 8, 8), (3744, 1, 1)),
+            (op, "1hw", (4224, 8, 8), (1, 8, 8)),
+            (op, "111", (1040, 16, 16), (1, 1, 1)),
+            (op, "1hw", (1040, 16, 16), (1, 16, 16)),
+        ])
 
     for idx, (op, mode, shape, operand) in enumerate(cases):
         c, h, w = shape
@@ -234,6 +242,9 @@ def verify_spatial_scalar(compiler: pathlib.Path, tmp: pathlib.Path) -> int:
         for hw in (8, 16):
             for c in (16, 32, 48, 80, 96, 128, 256, 512, 1024):
                 cases.append((op, (c, hw, hw)))
+        # Pin exact admitted r534 <= 0x84200 spatial-scalar channel maxima
+        cases.append((op, (4224, 8, 8)))
+        cases.append((op, (1056, 16, 16)))
 
     for idx, (op, shape) in enumerate(cases):
         c, h, w = shape
@@ -333,9 +344,16 @@ def verify_refusals(compiler: pathlib.Path, tmp: pathlib.Path) -> int:
         # Non-0.5 scalar constant on non-affine ops must stay rejected
         ("H14", make_scalar_mil("maximum", (128, 1, 1), "1.0")),
         ("H14", make_scalar_mil("minimum", (128, 1, 1), "2.0")),
-        # Exceeds single-tile PE L2 SRAM budget / channel ceiling
+        # Exceeds single-tile PE L2 SRAM budget (exact max+16 for every mode) / channel ceiling
+        ("H14", make_broadcast_mil("add", (4240, 8, 8), (1, 1, 1))),
+        ("H14", make_broadcast_mil("add", (3760, 8, 8), (3760, 1, 1))),
+        ("H14", make_broadcast_mil("add", (4240, 8, 8), (1, 8, 8))),
+        ("H14", make_broadcast_mil("add", (1056, 16, 16), (1, 1, 1))),
         ("H14", make_broadcast_mil("add", (1040, 16, 16), (1040, 1, 1))),
+        ("H14", make_broadcast_mil("add", (1056, 16, 16), (1, 16, 16))),
         ("H14", make_broadcast_mil("mul", (2048, 16, 16), (1, 1, 1))),
+        ("H14", make_scalar_mil("add", (4240, 8, 8))),
+        ("H14", make_scalar_mil("add", (1072, 16, 16))),
         ("H14", make_scalar_mil("add", (2048, 16, 16))),
         ("H14", make_scalar_mil("add", (16400, 1, 1))),
         # H17 / H18 unaffected by H14-only generic expansion
