@@ -297,6 +297,7 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h14_strided_conv_weights.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_conv.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_relu_fusion.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_residual_activation_chains.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_matmul_epilogues.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_binary.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_chain_weight_packing_and_exp.py $(BUILD)/mil-hwxc

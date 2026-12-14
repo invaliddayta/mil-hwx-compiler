@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -1185,6 +1186,104 @@ Program encodeMatvecParity(Generation generation, MatvecShape shape,
     return program;
 }
 
+bool supportsResidualActivation(UnaryOperation op, ElementwiseShape s) {
+    if (op != UnaryOperation::Relu && op != UnaryOperation::Gelu &&
+        op != UnaryOperation::Silu) return false;
+    // Stay in the two observed L2 bank-padding regimes. Below C128 the
+    // NE vector form can change lane mode; above C1024 a larger live span
+    // would be required. Bound dimensions before multiplying them.
+    if (!s.channels || s.channels > 1024 || s.channels % 32) return false;
+    if (s.height == 1 && s.width == 1) return s.channels >= 128;
+    // Limit the physical surface to the measured 32 KiB spatial tile.
+    return s.width == s.height && (s.width == 4 || s.width == 8) &&
+           s.height * s.channels <= 512;
+}
+
+Program encodeResidualActivation(UnaryOperation op, ElementwiseShape shape,
+                                 bool inputFirst) {
+    if (!supportsResidualActivation(op, shape))
+        throw std::invalid_argument("H14 residual activation outside single-tile envelope");
+    const auto [c, h, w] = shape;
+    const bool spatial = h != 1, lut = op != UnaryOperation::Relu;
+    const uint32_t hw = h << 16 | w, plane = 64 * h;
+    const uint32_t packed = 16 * c;
+    const uint32_t pitch = packed + (c % 64 ? 16 : 32);
+    const uint32_t span = h * pitch, split = spatial ? span : 2 * c;
+    const uint32_t input = inputFirst ? 4 : 5, output = 9 - input;
+    const uint32_t peMode = 4 | (__builtin_ctz(w) << 4);
+    // The vector LUT task keeps the skip operand compact (2*C); the PE
+    // then writes after both it and the packed activation. Spatial tasks
+    // use two equally pitched L2 surfaces, with no intermediate BAR.
+    const uint32_t descriptor = lut ? (spatial ? 0 : c * 9 / 2048) :
+        c * h * 9 / (spatial ? 2048 : 1024);
+    std::vector<uint32_t> text(4, 0); // zero-size prefix
+    auto emit = [&](std::initializer_list<uint32_t> words) {
+        text.insert(text.end(), words);
+    };
+    auto relocate = [&](uint32_t address, uint32_t slot) {
+        emit({0x20008000u | (slot << 23) | (address / 4), 0, 0});
+    };
+    size_t start = text.size();
+    auto finish = [&]() { text[start] |= uint32_t(text.size() - start) << 16; };
+    if (lut) {
+        emit({0, descriptor, 8, 0, 0xfff868, 0, 1, 0x50001});
+        emit({0x640, 0x10240, 0x84000679, 0x21, 128}); // kernel DMA
+        if (spatial) {
+            emit({0xb32e0000, hw, c, c, hw, 0, 0x14001, h, 0x244401, 0x100000});
+            emit({0x80310440, 0xe21, 0xce, 64, plane});
+        } else {
+            emit({0xb30e0000, hw, c, c, hw, 0x84001, h, 0x30200001, 0x100000});
+            emit({0x80210440, 0xe21, 0xce, plane});
+        }
+        emit({0x454, 0x01002031});
+        emit({spatial ? 0x9a0f8141u : 0x820f8141u, 0x500171, split, 16,
+              spatial ? pitch : packed, packed, packed, 0x500170});
+        if (spatial) emit({16, pitch});
+        emit({0x80048340, 0x10082, 0x121c0c, 0x3c00}); // NE lookup
+        emit({0x20808680, 0, 0, 0x2080067d, 0});
+        relocate(0x1110, input);
+        finish();
+        text.resize((text.size() + 3) & ~size_t(3), 0);
+        start = text.size();
+    }
+    emit({lut ? 1u : 0u, lut ? (spatial ? 0 : c * 3 / 2048) : descriptor,
+          lut ? 0x22u : 0x2au, 0, 0xfff868, 0, 0, 1});
+    emit({0x640, 0x80});
+    emit({lut && !spatial ? 0xbe0e0000u : 0xb60e0000u, hw, c, c, hw, h, peMode});
+    if (lut && !spatial) emit({0x200});
+    emit({lut ? 0x31u : 0x33u, 0});
+    if (!lut) {
+        emit({0x18440, 0xe21, 0xe20, 0xce, 0xce}); // dual read of the input
+        if (spatial) emit({0xb0308446, 64, plane, 64, plane});
+        else emit({0x98100447, plane, plane});
+        emit({0x01002031, 0x01002031});
+        emit({0x8ffe8140, 16, 0x01500172, 16, pitch, packed, packed, span,
+              16, pitch, packed, packed, 0x0050017a, 2 * span});
+    } else {
+        emit({spatial ? 0x86638141u : 0x86018141u, 0x130, split, 16});
+        if (spatial) emit({pitch, 16, pitch});
+        emit({0x14a, split + (spatial ? span : packed)});
+    }
+    emit({0x240, 0x80000}); // PE add
+    emit({spatial ? 0x804c0540u : 0x80480540u, lut ? 0x01010e31u : 0x01000e31u});
+    if (spatial) emit({64});
+    emit({plane, 0x01302031});
+    // The short ReLU form and the spatial LUT consumer each have two
+    // dummy writes to TDMA destination 0x1524 before their relocations.
+    if (spatial == lut) emit({0x549, 0xdead, 0x549, 0xdead});
+    if (!lut) { relocate(0x1110, input); relocate(0x1128, input); }
+    relocate(0x1508, output);
+    finish();
+    const uint32_t tasks = lut ? 2 : 1;
+    Program p = streamProgram(text.data(), text.size(), tasks, tasks * 0x11, descriptor);
+    p.constants = lut ? unaryLutTable(op) : std::vector<uint8_t>(tileBytes, 0);
+    if (lut && p.constants.size() != 128)
+        throw std::logic_error("H14 residual activation is missing its unary table");
+    p.inputs = {elementwiseTensor(input, shape)};
+    p.output = elementwiseTensor(output, shape);
+    return p;
+}
+
 bool supportsExpScaledChainParity(std::uint32_t channels) {
     return expChainTemplate(channels);
 }
@@ -2139,7 +2238,8 @@ std::vector<std::uint8_t> encodeANEC(const Program &program) {
     if (program.inputs.empty() || program.inputs.size() > 2)
         throw std::invalid_argument("H14 ANEC requires one or two input tensors");
 
-    validateTensor(program.output, 4, "output allocation does not cover its physical span");
+    validateTensor(program.output, 4,
+                   "output allocation does not cover its physical span");
     for (std::size_t index = 0; index != program.inputs.size(); ++index)
         validateTensor(program.inputs[index], static_cast<std::uint32_t>(5 + index),
                        "input allocation does not cover its physical span");

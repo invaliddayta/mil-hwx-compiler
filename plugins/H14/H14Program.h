@@ -147,6 +147,11 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
                                             std::size_t weightBytes,
                                             const std::uint8_t *bias = nullptr,
                                             std::size_t biasBytes = 0);
+/// Single-tile H14 form of x + act(x), with both boundary BARs allocated
+/// in symbol order. No intermediate surface is bound.
+bool supportsResidualActivation(UnaryOperation operation, ElementwiseShape shape);
+Program encodeResidualActivation(UnaryOperation operation, ElementwiseShape shape,
+                                 bool inputFirst);
 /// True when the decoded Apple corpus covers the scaled exp chain at this channel count: one MIL program of exp, mul by a scalar, add a
 /// scalar, mul, mul by a scalar, which Apple emits as three tasks.
 bool supportsExpScaledChainParity(std::uint32_t channels);
