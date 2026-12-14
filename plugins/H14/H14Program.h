@@ -276,6 +276,24 @@ Program encodeChainParity(ChainPattern pattern, MatvecShape first,
                           std::size_t secondBytes);
 /// Byte lengths of the tasks a task stream carries, in stream order.
 std::vector<std::size_t> taskSizes(const std::vector<std::uint8_t> &stream);
+
+/// True when the decoded corpus covers a single-program H14
+/// `layer_norm -> matmul` chain at `shape` with positive finite fp16
+/// `epsilonBits`.
+bool supportsLnMatvecChainParity(MatvecShape shape,
+                                 std::uint16_t epsilonBits = 0x00a8u);
+
+/// Encodes Apple's multi-task H14 `layer_norm -> matmul` chain program for a
+/// covered geometry. `weights` is the `[columns, reduction]` row-major fp16
+/// constant packed into the constant section, and every PE variance task's
+/// `0x908` word is patched from `0x3c0000a8` to `(0x3c00 << 16) | epsilonBits`
+/// when `epsilonBits != 0x00a8`. Throws when `shape` is outside the decoded
+/// envelope or `epsilonBits` is not a positive finite fp16 encoding.
+Program encodeLnMatvecChainParity(MatvecShape shape,
+                                  std::uint16_t epsilonBits,
+                                  const std::uint8_t *weights,
+                                  std::size_t weightBytes);
+
 std::vector<std::uint8_t> encodeANEC(const Program &program);
 
 }

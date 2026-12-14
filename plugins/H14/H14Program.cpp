@@ -131,6 +131,18 @@ struct OracleChainTemplate {
     std::uint32_t scratchDescriptorWord;
 };
 
+/// One minted `layer_norm -> matmul` chain, keyed by the matvec geometry
+/// `{rows, reduction, columns}` of the trailing projection.
+struct OracleLnMatvecChainTemplate {
+    MatvecShape shape;
+    const std::uint32_t *text;
+    std::size_t textWords;
+    std::uint32_t taskCount;
+    std::uint32_t programRecordCount;
+    std::uint32_t unresolvedDescriptorWord;
+    std::uint32_t scratchDescriptorWord;
+};
+
 #include "H14ElementwiseTemplates.inc"
 #include "H17ElementwiseTemplates.inc"
 #include "H18ElementwiseTemplates.inc"
@@ -2712,6 +2724,99 @@ void fuseMatmulOutputScale(Program &program, std::uint16_t scaleBits) {
             "h14.chain-unrepresentable-edge: matmul compute task is not the "
             "decoded fp16 1.0 output-scale form");
     storeLE32(program.taskStream, word, scaleBits);
+}
+
+namespace {
+
+const OracleLnMatvecChainTemplate *lnMatvecChainTemplate(MatvecShape shape) {
+    for (const OracleLnMatvecChainTemplate &candidate : kH14LnMatvecChainTasks)
+        if (sameShape(candidate.shape, shape))
+            return &candidate;
+    return nullptr;
+}
+
+} // namespace
+
+bool supportsLnMatvecChainParity(MatvecShape shape, std::uint16_t epsilonBits) {
+    return isPositiveFiniteFp16(epsilonBits) &&
+           lnMatvecChainTemplate(shape) != nullptr;
+}
+
+Program encodeLnMatvecChainParity(MatvecShape shape,
+                                  std::uint16_t epsilonBits,
+                                  const std::uint8_t *weights,
+                                  std::size_t weightBytes) {
+    if (!isPositiveFiniteFp16(epsilonBits))
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: H14 layer_norm epsilon must be a "
+            "positive finite fp16 value");
+    const OracleLnMatvecChainTemplate *source = lnMatvecChainTemplate(shape);
+    if (!source)
+        throw std::invalid_argument(
+            "h14.chain-outside-envelope: this layer_norm->matmul chain is "
+            "outside the decoded parity envelope");
+    Program program = streamProgram(source->text, source->textWords,
+                                    source->taskCount,
+                                    source->programRecordCount,
+                                    source->unresolvedDescriptorWord);
+    program.scratchDescriptorWord = source->scratchDescriptorWord;
+    std::size_t patchedEpsilonTasks = 0;
+    for (std::uint32_t task = 0; task != program.taskCount; ++task) {
+        const auto span = h14TaskSpan(program.taskStream, task);
+        std::size_t word = 0;
+        if (!findH14RegisterOffset(program.taskStream, span.first, span.second,
+                                   0x908, word))
+            continue;
+        if (loadLE32(program.taskStream, word) != 0x3c0000a8u)
+            throw std::logic_error(
+                "H14 layer_norm->matmul stream carries an unexpected 0x908 "
+                "epsilon word");
+        if (epsilonBits != 0x00a8u)
+            storeLE32(program.taskStream, word,
+                      0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
+        ++patchedEpsilonTasks;
+    }
+    if (patchedEpsilonTasks == 0)
+        throw std::logic_error(
+            "H14 layer_norm->matmul stream carries no 0x908 epsilon word");
+    std::vector<std::uint8_t> packed =
+        packMatvecWeights(source->shape, weights, weightBytes);
+    std::size_t kdmaTasks = 0;
+    std::size_t totalLaneBytes = 0;
+    for (std::uint32_t task = 0; task != program.taskCount; ++task) {
+        const auto span = h14TaskSpan(program.taskStream, task);
+        std::size_t firstLaneWord = 0;
+        if (!findH14RegisterOffset(program.taskStream, span.first, span.second,
+                                   0x1998, firstLaneWord))
+            continue;
+        ++kdmaTasks;
+        std::size_t groupWord = 0;
+        if (!findH14RegisterOffset(program.taskStream, span.first, span.second,
+                                   0x001c, groupWord) ||
+            loadLE32(program.taskStream, groupWord) != 4u)
+            throw std::logic_error(
+                "H14 layer_norm->matmul KDMA task does not use a 16-column "
+                "interleave group");
+        for (std::size_t lane = 0; lane != matvecLaneCount; ++lane) {
+            std::size_t laneWord = 0;
+            if (!findH14RegisterOffset(
+                    program.taskStream, span.first, span.second,
+                    0x1998u + static_cast<std::uint32_t>(lane) * 4u, laneWord))
+                throw std::logic_error(
+                    "H14 layer_norm->matmul KDMA task is missing a lane size "
+                    "word");
+            totalLaneBytes += loadLE32(program.taskStream, laneWord);
+        }
+    }
+    if (kdmaTasks != 1 || totalLaneBytes != packed.size())
+        throw std::logic_error(
+            "H14 layer_norm->matmul KDMA lanes do not match packed weights");
+    program.constants = std::move(packed);
+    program.inputs = {
+        matvecTensor(5, source->shape.rows, source->shape.reduction)};
+    program.output =
+        matvecTensor(4, source->shape.rows, source->shape.columns);
+    return program;
 }
 
 

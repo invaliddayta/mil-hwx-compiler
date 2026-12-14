@@ -597,15 +597,71 @@ def check_chain_package(root):
         else:
             assert_constants(constants, oracle)
 
-    # Chain refusals: bias folds are five operations, attention brings three
-    # boundary inputs past the two-surface envelope, and a normalization
-    # producer is not a matvec.
+    # Single-program layer_norm -> matmul chains: minted task stream for each
+    # recorded geometry with real projection weights packed into the constant
+    # section.
+    for name in (
+        "chain_lnproj_d256_s64", "chain_lnproj_d256_s128",
+        "chain_lnproj_d512_s64", "chain_lnproj_d512_s128",
+        "chain_lnproj_d512_s256", "chain_lnproj_d512_s512",
+        "chain_lnproj_d768_s64", "chain_lnproj_d768_s128",
+        "chain_lnproj_d1024_s64", "chain_lnproj_d1024_s128",
+        "env_chain_ln_matmul_m1_k2048_n2048",
+        "env_chain_ln_matmul_m1_k2048_n4096",
+        "env_chain_ln_matmul_m1_k4096_n2048",
+        "env_chain_ln_matmul_m1_k4096_n4096",
+        "env_chain_ln_matmul_m32_k2048_n2048_b1",
+    ):
+        oracle = json.loads((ROOT / "research/oracles/h14" /
+                             f"{name}.json").read_text())
+        case_root = root / name
+        case_root.mkdir()
+        model = case_root / "model.mil"
+        model.write_text(oracle["mil"])
+        write_weights(oracle, case_root)
+        output = case_root / "out"
+        result = subprocess.run(
+            [str(COMPILER), "--mil", str(model), "--model-root",
+             str(case_root), "--target", "H14", "--schedule", "chain",
+             "--output", str(output)],
+            capture_output=True, text=True, timeout=scaled_timeout(120),
+            check=False)
+        assert result.returncode == 0, \
+            f"{name}: {result.stdout}{result.stderr}"
+        manifest = json.loads((output / "manifest.json").read_text())
+        program = manifest["programs"][0]
+        assert manifest["schedule"] == "chain"
+        assert manifest["dispatchPlan"] == [0]
+        assert len(manifest["programs"]) == 1
+        assert program["encoder"] == "composed-chain"
+        assert program["operation"] == "chain"
+        assert len(manifest["tasks"]) == \
+            program["taskDescriptors"] == len(oracle["task_descriptors"])
+        assert {item["operation"] for item in manifest["tasks"]} == \
+            {"layer_norm"}
+        assert manifest["scratch"] == {"bytes": 0, "regions": {}}
+        assert len(manifest["tensors"]) == 2
+        assert manifest["intermediates"] == []
+        assert not program.get("fused")
+        payload = (output / program["file"]).read_bytes()
+        tasks, constants, _, header = anec_contents(payload)
+        assert len(tasks) == header["task_count"] == \
+            program["taskDescriptors"]
+        assert_tasks(tasks, oracle)
+        if name.startswith("env_chain_ln_matmul"):
+            assert len(constants) == \
+                oracle["constant_section"]["size"], name
+            assert sum(b != 0 for b in constants) == \
+                oracle["constant_section"]["nonzero_bytes"], name
+        else:
+            assert_constants(constants, oracle)
+
+    # Chain refusals: bias folds are five operations, and attention brings
+    # three boundary inputs past the two-surface envelope.
     for name, code in (
         ("chain_ffn_d256_s64_biasbcast", "h14.chain-unrepresentable-edge"),
         ("chain_attn_s64_dh64", "h14.chain-outside-envelope"),
         ("chain_attn_s128_dh64_noscale", "h14.chain-outside-envelope"),
-        ("env_chain_ln_matmul_m1_k2048_n2048",
-         "h14.chain-unrepresentable-edge"),
     ):
         oracle = json.loads((ROOT / "research/oracles/h14" /
                              f"{name}.json").read_text())

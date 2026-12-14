@@ -799,6 +799,45 @@ static BOOL int32Scalar(ANEGraphValue *value, long long *result) {
     return int32Literal(value.producer.attributes[@"val"], result);
 }
 
+/// Matches a two-operation `layer_norm -> matmul/linear` chain whose
+/// normalization reduces the last axis with no affine gamma/beta and a
+/// positive finite fp16 epsilon.
+static BOOL chainLnMatvecSequence(NSArray<ANEGraphOperation *> *operations,
+                                  std::uint16_t *epsilonBitsOut) {
+    if (operations.count != 2) return NO;
+    ANEGraphOperation *ln = operations[0];
+    ANEGraphOperation *proj = operations[1];
+    if (![ln.operationName isEqualToString:@"layer_norm"]) return NO;
+    if (![proj.operationName isEqualToString:@"matmul"] &&
+        ![proj.operationName isEqualToString:@"linear"])
+        return NO;
+    ANEGraphValue *x = ln.operands[@"x"].value;
+    ANEGraphValue *normOut = ln.results[0];
+    if (!x || !fp16Tensor(x) || !fp16Tensor(normOut) ||
+        x.type.shape.count < 2 || !tensor(normOut, x.type.shape) ||
+        proj.operands[@"x"].value != normOut)
+        return NO;
+    // Reject affine layer_norm (gamma/beta) or unexpected attributes.
+    if (ln.arguments.count != 3) return NO;
+    ANEGraphValue *axesValue = ln.operands[@"axes"].value;
+    long long axis = 0;
+    if (!int32Vector(axesValue, 1, &axis) && !int32Scalar(axesValue, &axis))
+        return NO;
+    const long long rank = static_cast<long long>(x.type.shape.count);
+    if (axis < 0) axis += rank;
+    if (axis != rank - 1) return NO;
+    float epsilon = 0.0f;
+    if (!fp32Attribute(ln.arguments[@"epsilon"], &epsilon) ||
+        !std::isfinite(epsilon) || epsilon <= 0.0f)
+        return NO;
+    const std::uint16_t bits = fp16Bits(epsilon);
+    if ((bits & 0x8000u) != 0 || (bits & 0x7fffu) == 0 ||
+        (bits & 0x7c00u) == 0x7c00u)
+        return NO;
+    *epsilonBitsOut = bits;
+    return YES;
+}
+
 static BOOL constantString(ANEGraphValue *value, NSString **text) {
     if (!value || !constantValue(value) || value.producer.arguments.count ||
         value.type.elementType != ANEElementTypeString) return NO;
@@ -1562,19 +1601,23 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     ANEGraphOperation *chainEpilogueOp = nil;
     ane::h14::ChainPattern chainPattern{};
     ane::h14::UnaryOperation chainUnary{};
+    std::uint16_t chainLnEpsilonBits = 0x00a8u;
     ane::h14::Program mintedProgram;
     const BOOL mintedChain = chainSchedule &&
         chainMatvecSequence(sourceOperations, &chainPattern, &chainUnary);
+    const BOOL mintedLnChain = chainSchedule && !mintedChain &&
+        chainLnMatvecSequence(sourceOperations, &chainLnEpsilonBits);
+    const BOOL mintedAnyChain = mintedChain || mintedLnChain;
     if (chainSchedule) {
         if (!chain || function.inputs.count > 2 ||
-            (mintedChain && function.inputs.count != 1))
+            (mintedAnyChain && function.inputs.count != 1))
             return reject(diagnostics,
                 @"H14 composed scheduling needs at least two operations and at most two boundary inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
         ANEGraphOperation *first = sourceOperations[0];
         BOOL firstMatvec = [first.operationName isEqualToString:@"matmul"] ||
                            [first.operationName isEqualToString:@"linear"];
-        if (!mintedChain) {
+        if (!mintedAnyChain) {
             if (sourceOperations.count == 2) {
                 ane::h14::UnaryOperation epilogueUnary;
                 uint16_t epilogueScale;
@@ -1757,8 +1800,63 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         [dispatchPlan addObject:@0];
     }
 
+    if (mintedLnChain) {
+        NSData *payload = nil;
+        try {
+            ane::h14::MatvecShape projShape;
+            NSData *weights = nil;
+            NSData *bias = nil;
+            if (!matvecPlan(lastOperation, target, modelRoot, diagnostics,
+                            &projShape, &weights, &bias, YES))
+                return NO;
+            if (bias)
+                return reject(diagnostics,
+                    @"h14.chain-unrepresentable-edge: minted layer_norm->matmul chains carry no bias operand",
+                    lastOperation, @"h14.chain-unrepresentable-edge");
+            mintedProgram = ane::h14::encodeLnMatvecChainParity(
+                projShape, chainLnEpsilonBits,
+                static_cast<const std::uint8_t *>(weights.bytes),
+                weights.length);
+            if (hwx) {
+                payload = encodeHWX(mintedProgram, target.architecture, @[],
+                                    error);
+                if (!payload) return NO;
+            } else {
+                std::vector<std::uint8_t> anec =
+                    ane::h14::encodeANEC(mintedProgram);
+                payload = [NSData dataWithBytes:anec.data()
+                                         length:anec.size()];
+            }
+        } catch (const std::exception &exception) {
+            return reject(diagnostics,
+                [NSString stringWithUTF8String:exception.what()], lastOperation,
+                @"h14.chain-outside-envelope");
+        }
+        tensors[lastOperation.results[0].name] = @{
+            @"shape": lastOperation.results[0].type.shape,
+            @"logicalBytes": @(logicalBytes(lastOperation.results[0])),
+            @"role": @"output"};
+        NSMutableDictionary *record = [@{
+            @"file": [@"program-0." stringByAppendingString:format],
+            @"bytes": @(payload.length),
+            @"taskDescriptors": @(mintedProgram.taskCount),
+            @"encoder": @"composed-chain", @"operation": @"chain",
+            @"inputs": @[binding(function.inputs[0],
+                                 mintedProgram.inputs[0])],
+            @"constantInputs": @{},
+            @"outputs": @[binding(lastOperation.results[0],
+                                  mintedProgram.output)],
+            @"constantOffset": @(mintedProgram.constantOffsetBytes),
+            @"constantBytes": @(mintedProgram.constants.size()),
+            @"firstTaskBytes": @(mintedProgram.firstTaskBytes),
+        } mutableCopy];
+        [programRecords addObject:record];
+        [payloads addObject:payload];
+        [dispatchPlan addObject:@0];
+    }
+
     for (ANEGraphOperation *operation in
-         expChain || mintedChain ? @[] : sourceOperations) {
+         expChain || mintedAnyChain ? @[] : sourceOperations) {
         NSString *name = operation.operationName;
         if (chainSchedule && operation == chainBiasAddOp) {
             [chainOpRecords addObject:@{
@@ -2015,7 +2113,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
             return reject(diagnostics,
                 @"H14 first operation bindings differ from the function inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
-        if (mintedChain) {
+        if (mintedAnyChain) {
             taskRecords = [NSMutableArray
                 arrayWithCapacity:mintedProgram.taskCount];
             NSString *producerOperation =
