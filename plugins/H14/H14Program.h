@@ -214,20 +214,23 @@ void fuseMatmulPostOperation(Program &program, PostOperation operation);
 /// table (abs, relu, softplus).
 std::vector<std::uint8_t> unaryLutTable(UnaryOperation operation);
 
-/// Fuses a lookup-table unary epilogue into the two-task Apple matvec form.
-/// Verified byte-exact against the `chain_pair_mm_silu` and
-/// `chain_pair_mm_gelu` oracles: the compute task's NE word `0xd04` gains
-/// the lookup-table bit `0x00020000`, the fifteen kernel-DMA lane offsets
-/// at `0x195c`-`0x1994` grow by lane*128, the sixteen lane sizes at
-/// `0x1998`-`0x19d4` grow by 128, and the constant section becomes sixteen
-/// `[128-byte table][lane weights]` segments. `table` is the 128-byte table
-/// `unaryLutTable` returns.
+/// Fuses a lookup-table unary epilogue into the two-task Apple matvec form
+/// (unbiased `0x00101c00` or biased `0x00101c10`).
+/// Verified byte-exact against the `chain_pair_mm_silu`, `chain_pair_mm_gelu`,
+/// `sched_bias_lut_c1024_d256_s64`, and `sched_bias_lut_c256_d1024_s64`
+/// oracles: the compute task's NE word `0xd04` gains the lookup-table bit
+/// `0x00020000`, the fifteen kernel-DMA lane offsets at `0x195c`-`0x1994` grow
+/// by lane*128, the sixteen lane sizes at `0x1998`-`0x19d4` grow by 128, and
+/// the constant section becomes sixteen `[128-byte table][lane bytes]`
+/// segments (preserving any per-lane bias words ahead of the weights). `table`
+/// is the 128-byte table `unaryLutTable` returns.
 void fuseMatmulLutPostOperation(Program &program, const std::uint8_t *table);
 
-/// Fuses the scalar output multiply into the two-task Apple matvec form.
-/// Verified byte-exact against the `chain_pair_mm_mul` oracle: the compute
-/// task's NE word `0xd10` carries the fp16 multiplier verbatim (the oracle
-/// records 0.125 as `0x00003000`) and no other word moves. Throws unless
+/// Fuses the scalar output multiply into the two-task Apple matvec form
+/// (unbiased or biased; NE applies `0xd10` after bias addition and before the
+/// LUT stage). Verified byte-exact against the `chain_pair_mm_mul` oracle: the
+/// compute task's NE word `0xd10` carries the fp16 multiplier verbatim (the
+/// oracle records 0.125 as `0x00003000`) and no other word moves. Throws unless
 /// the word is the decoded 1.0 default `0x00003c00`.
 void fuseMatmulOutputScale(Program &program, std::uint16_t scaleBits);
 

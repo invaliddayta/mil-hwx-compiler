@@ -1592,13 +1592,19 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                 }
             } else if (sourceOperations.count == 3 && firstMatvec &&
                        matvecBiasAddPlan(sourceOperations[1], first.results[0],
-                                         &chainBiasValue) &&
-                       [lastOperation.operationName isEqualToString:@"relu"]) {
+                                         &chainBiasValue)) {
+                ane::h14::UnaryOperation epilogueUnary;
+                uint16_t epilogueScale;
+                if (!chainEpilogue(lastOperation, &epilogueUnary,
+                                   &epilogueScale))
+                    return reject(diagnostics,
+                        @"h14.chain-unrepresentable-edge: only a final relu, lookup-table unary, or scalar multiply has a decoded biased-matmul epilogue",
+                        lastOperation, @"h14.chain-unrepresentable-edge");
                 chainBiasAddOp = sourceOperations[1];
                 chainEpilogueOp = lastOperation;
             } else {
                 return reject(diagnostics,
-                    @"h14.chain-unrepresentable-edge: composed scheduling supports one producer followed by a decoded epilogue, matmul/linear followed by constant bias add (with optional relu), or a decoded multi-matvec chain",
+                    @"h14.chain-unrepresentable-edge: composed scheduling supports one producer followed by a decoded epilogue, matmul/linear followed by constant bias add (with optional decoded epilogue), or a decoded multi-matvec chain",
                     sourceOperations[0], @"h14.chain-unrepresentable-edge");
             }
         }
