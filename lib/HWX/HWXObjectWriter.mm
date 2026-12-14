@@ -103,12 +103,13 @@ static BOOL logicalBytes(HWXObjectBinding *binding, NSUInteger *result) {
                                    result);
 }
 static NSData *bufferReference(HWXObjectBinding *binding, uint64_t vmAddress) {
-    NSMutableData *data=[NSMutableData dataWithLength:0x20];
-    writeU32(data,0,0x40); writeU32(data,4,0x20); writeU64(data,8,0x18);
-    writeU64(data,0x10,vmAddress);
     NSData *name=[binding.shortName dataUsingEncoding:NSUTF8StringEncoding];
-    NSUInteger length=MIN((NSUInteger)8,name.length);
-    [data replaceBytesInRange:NSMakeRange(0x18,length) withBytes:name.bytes];
+    if (!name || name.length > UINT32_MAX - 0x20) return nil;
+    uint32_t size=(uint32_t)alignUp(0x18 + name.length + 1, 8);
+    NSMutableData *data=[NSMutableData dataWithLength:size];
+    writeU32(data,0,0x40); writeU32(data,4,size); writeU64(data,8,0x18);
+    writeU64(data,0x10,vmAddress);
+    [data replaceBytesInRange:NSMakeRange(0x18,name.length) withBytes:name.bytes];
     return data;
 }
 static NSData *programDescriptor(uint64_t textAddress,uint64_t textConstAddress,
@@ -145,7 +146,13 @@ static NSData *programDescriptor(uint64_t textAddress,uint64_t textConstAddress,
         writeU32(d,0,4); writeU32(d,4,0x890); writeU32(d,8,4);
         writeU32(d,0xc,0x222); writeU64(d,0x10,textAddress);
         writeU64(d,0x20,textConstAddress);
-        writeU64(d,0x50,scratchAddress);
+        if (info.scratchAllocationByteLength) {
+            writeU64(d,0x40,scratchAddress);
+            for (NSUInteger i = 0; i < resourceAddresses.count; ++i)
+                writeU64(d,0x50 + i * 0x10,resourceAddresses[i].unsignedLongLongValue);
+        } else {
+            writeU64(d,0x50,scratchAddress);
+        }
         writeU64(d,0x810,textAddress);
         writeU32(d,0x820,4); writeU32(d,0x824,taskWordCount);
         writeU32(d,0x830,(uint32_t)info.taskCount);
@@ -629,7 +636,9 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
     BOOL compactThreeSurface = bindings.count == 3 &&
         programInfo.descriptorLayout == HWXProgramDescriptorLayoutLinear &&
         firstBindingLogicalValid && firstBindingLogicalBytes <= 0x100000;
-    uint32_t textFileOffset = textConstants ? 0x4000 :
+    // A fourth tensor descriptor pushes the commands past the first 16 KiB page.
+    BOOL fourSurfaceH14 = architecture == HWXObjectArchitectureH14 && bindings.count == 4;
+    uint32_t textFileOffset = textConstants ? (fourSurfaceH14 ? 0x8000 : 0x4000) :
         ((kernelRelocationOffsets.count <= 1 &&
           (bindings.count == 2 || compactThreeSurface)) ? 0x4000 : 0x8000);
     uint64_t textConstOffset = textConstVM - textVM;
@@ -695,9 +704,20 @@ static NSData *symbolTableCommand(uint32_t symbolOffset,
         [commands addObject:segmentRecord("__KERN_0",kernelVM,kernelSegmentSize,
             kernelFileOffset,kernelSegmentSize,1,1,4,&kernSec,1)];
     }
-    for (NSUInteger i = 0; i < bindings.count; ++i)
-        [commands addObject:bufferReference(bindings[i],
-            bindingVMs[i].unsignedLongLongValue)];
+    for (NSUInteger i = 0; i < bindings.count; ++i) {
+        NSData *reference = bufferReference(bindings[i],
+            bindingVMs[i].unsignedLongLongValue);
+        if (!reference) {
+            if (error) {
+                *error = [NSError errorWithDomain:HWXObjectWriterErrorDomain
+                    code:1
+                    userInfo:@{NSLocalizedDescriptionKey:
+                        @"binding shortName exceeds buffer reference command size limit"}];
+            }
+            return nil;
+        }
+        [commands addObject:reference];
+    }
     NSMutableArray<NSNumber *> *resourceAddresses = [bindingVMs mutableCopy];
     if (hasKernel) [resourceAddresses addObject:@(kernelVM)];
     NSUInteger firstTaskBytes = programInfo.firstTaskByteLength ?: taskDescriptor.length;

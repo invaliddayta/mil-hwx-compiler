@@ -105,9 +105,10 @@ struct Program {
     /// (H14) or 0x890 (H17, H18). Parity carries the oracle values.
     std::uint32_t programRecordCount = 0;
     std::uint32_t unresolvedDescriptorWord = 0;
-    /// Command offset 0x858, which Apple sets to the input surface byte count
-    /// for the three-task layer_norm-over-every-axis form on a multi-channel
-    /// surface and leaves zero for every other decoded H14 program.
+    /// Tile-rounded backing for the attention intermediate on BAR 3.
+    std::uint32_t scratchAllocationBytes = 0;
+    /// Command offset 0x858: unrounded scratch extent for attention, or the
+    /// input byte count for multi-channel layer_norm over every axis.
     std::uint32_t scratchDescriptorWord = 0;
 };
 
@@ -152,6 +153,10 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
 bool supportsExpScaledChainParity(std::uint32_t channels);
 /// Encodes Apple's three-task program for the scaled exp chain over a [1, channels, 1, 1] fp16 surface.
 Program encodeExpScaledChainParity(std::uint32_t channels);
+/// One nine-task QK^T -> scaled last-axis softmax -> PV program. Surface
+/// slots in Q, K, V, result order are the MIL names' ranks plus four.
+Program encodeAttentionParity(ElementwiseShape geometry, std::uint16_t scaleBits,
+                             const std::array<std::uint32_t, 4> &slots);
 /// True when the decoded Apple corpus covers this softmax, layer_norm, or
 /// reduction geometry as one H14 program. For LayerNorm, `epsilonBits` must
 /// be a positive finite fp16 encoding (defaulting to the decoded 1e-5 bits
