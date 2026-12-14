@@ -973,6 +973,53 @@ bool supportsMatvecParity(Generation generation, MatvecShape shape) {
            genericMatvecShape(generation, shape);
 }
 
+namespace {
+
+std::vector<std::uint8_t> packUnbiasedMatvecWeights(MatvecShape shape,
+                                                    const std::uint8_t *weights,
+                                                    std::size_t weightBytes,
+                                                    std::uint32_t group) {
+    constexpr std::uint32_t kLanes = 16;
+    if (!weights)
+        throw std::invalid_argument("H14 matvec weights must not be null");
+    if (!shape.reduction || !group || shape.columns < group * kLanes ||
+        shape.columns % (group * kLanes) != 0)
+        throw std::invalid_argument(
+            "H14 matvec packing requires a positive reduction and columns "
+            "divisible by group * 16");
+    if (weightBytes !=
+        static_cast<std::size_t>(shape.reduction) * shape.columns * 2)
+        throw std::invalid_argument(
+            "H14 matvec requires columns * reduction fp16 weights");
+    // Apple interleaves `group` weight rows at halfword granularity, packs
+    // each group of rows as one contiguous reduction-major plane, and orders
+    // the planes across the 16 KDMA lanes by the low four bits of the group
+    // index. Single-task matmuls use group=min(16, columns/16) (0x001c <= 4);
+    // multi-matvec chain producer tasks can also select group=32 (0x001c = 5).
+    const std::uint32_t groups = shape.columns / group;
+    const std::uint32_t planesPerLane = groups / kLanes;
+    std::vector<std::uint8_t> packed(weightBytes);
+    for (std::uint32_t column = 0; column != shape.columns; ++column) {
+        const std::uint32_t plane = column / group;
+        const std::uint32_t destinationPlane =
+            (plane % kLanes) * planesPerLane + plane / kLanes;
+        std::size_t destination =
+            (static_cast<std::size_t>(destinationPlane) * shape.reduction *
+                 group + column % group) * 2;
+        std::size_t source =
+            static_cast<std::size_t>(column) * shape.reduction * 2;
+        for (std::uint32_t index = 0; index != shape.reduction; ++index) {
+            packed[destination] = weights[source];
+            packed[destination + 1] = weights[source + 1];
+            destination += static_cast<std::size_t>(group) * 2;
+            source += 2;
+        }
+    }
+    return packed;
+}
+
+} // namespace
+
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
                                             const std::uint8_t *weights,
                                             std::size_t weightBytes,
@@ -1036,30 +1083,8 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
         }
         return packed;
     }
-    // Apple interleaves `group` weight rows at halfword granularity, packs
-    // each group of rows as one contiguous reduction-major plane, and orders
-    // the planes by the low four bits of the group index. Identical to the
-    // H13 permutation: research/mint_h14_matvec_probes.py rebuilds all 125
-    // known-weight H14 probe sections byte-for-byte from this rule.
     const std::uint32_t group = std::min<std::uint32_t>(16, shape.columns / 16);
-    const std::uint32_t groups = shape.columns / group;
-    std::vector<std::uint8_t> packed(weightBytes);
-    for (std::uint32_t column = 0; column != shape.columns; ++column) {
-        const std::uint32_t plane = column / group;
-        const std::uint32_t destinationPlane =
-            (plane % 16) * (groups / 16) + plane / 16;
-        std::size_t destination =
-            (static_cast<std::size_t>(destinationPlane) * shape.reduction *
-                 group + column % group) * 2;
-        std::size_t source = static_cast<std::size_t>(column) * shape.reduction * 2;
-        for (std::uint32_t index = 0; index != shape.reduction; ++index) {
-            packed[destination] = weights[source];
-            packed[destination + 1] = weights[source + 1];
-            destination += static_cast<std::size_t>(group) * 2;
-            source += 2;
-        }
-    }
-    return packed;
+    return packUnbiasedMatvecWeights(shape, weights, weightBytes, group);
 }
 
 Program encodeMatvecParity(Generation generation, MatvecShape shape,
@@ -2888,38 +2913,160 @@ Program encodeChainParity(ChainPattern pattern, MatvecShape first,
                           const std::uint8_t *firstWeights,
                           std::size_t firstBytes,
                           const std::uint8_t *secondWeights,
-                          std::size_t secondBytes) {
+                          std::size_t secondBytes,
+                          std::uint16_t lutInputScaleBits) {
     const OracleChainTemplate *source = chainTemplate(pattern, first, second);
     if (!source)
         throw std::invalid_argument(
             "h14.chain-outside-envelope: this multi-matvec chain is outside "
             "the decoded parity envelope");
+    if ((lutInputScaleBits & 0x7c00u) == 0x7c00u)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: LUT input scale must be a finite "
+            "fp16 value");
+    if (lutInputScaleBits != 0x3c00u &&
+        pattern != ChainPattern::MatvecLutMatvec)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: non-unit LUT input scale requires "
+            "the lookup-table chain pattern");
+    const MatvecShape shapes[] = {source->first, source->second};
+    const std::uint8_t *rawWeights[] = {firstWeights, secondWeights};
+    const std::size_t rawBytes[] = {firstBytes, secondBytes};
+    for (std::size_t p = 0; p != 2; ++p) {
+        if (!rawWeights[p])
+            throw std::invalid_argument("H14 matvec weights must not be null");
+        const std::size_t expected =
+            static_cast<std::size_t>(shapes[p].columns) *
+            shapes[p].reduction * 2;
+        if (rawBytes[p] != expected)
+            throw std::invalid_argument(
+                "H14 matvec requires columns * reduction fp16 weights");
+    }
     Program program = streamProgram(source->text, source->textWords,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
     program.scratchDescriptorWord = source->scratchDescriptorWord;
-    const std::vector<std::uint8_t> packed[] = {
-        packMatvecWeights(source->first, firstWeights, firstBytes),
-        packMatvecWeights(source->second, secondWeights, secondBytes)};
-    // The constant region follows each kernel-DMA task's own lane map: lane
-    // sizes at 0x1998 + lane*4 carry the weight bytes plus the 128-byte
-    // lookup table when the task's NE word 0xd04 sets the LUT bit, and the
-    // lanes consume the two producers' packed weights in stream order.
+    // Each kernel-DMA task packs its own output-channel slice (`0x0010`) of
+    // the active producer using the task's decoded channel interleave group
+    // (`1 << 0x001c`, where 4 = 16-channel group and 5 = 32-channel group),
+    // and prepends the 128-byte lookup table to each of its 16 KDMA lanes when
+    // NE word `0xd04` sets the LUT bit. When Apple splits a producer across
+    // multiple tasks (e.g. d512_s256 in L2 or d512_s512 via scratch DRAM), the
+    // tasks may run out of channel order; the task's destination base register
+    // (`0x0534 / 0x0538` for L2 writes, `0x1508 / (rows * 2)` for intermediate
+    // scratch writes, or `0x1508 / 2` for final output writes) identifies the
+    // exact output-channel start offset. On LUT-bearing tasks with a non-unit
+    // pre-scale (e.g. `exp` passing fp16(log2(e)) = 0x3dc5), NE word `0xd10`
+    // is patched from its decoded 1.0 default `0x3c00`.
+    auto tryReadReg = [&](std::size_t taskStart, std::size_t taskEnd,
+                          std::uint32_t reg, std::uint32_t &value) -> bool {
+        try {
+            value = loadLE32(program.taskStream,
+                             h14RegisterOffset(program.taskStream, taskStart,
+                                               taskEnd, reg));
+            return true;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    };
     std::vector<std::uint8_t> constants;
-    std::size_t producer = 0, cursor = 0;
+    std::size_t producer = 0;
+    std::vector<std::uint8_t> covered[2] = {
+        std::vector<std::uint8_t>(shapes[0].columns, 0),
+        std::vector<std::uint8_t>(shapes[1].columns, 0)};
+    std::uint32_t coveredCount[2] = {0, 0};
+    std::size_t lutScalePatched = 0;
     for (std::uint32_t index = 0; index != source->taskCount; ++index) {
         const auto span = h14TaskSpan(program.taskStream, index);
-        try {
-            h14RegisterOffset(program.taskStream, span.first, span.second,
-                              0x1998);
-        } catch (const std::invalid_argument &) {
+        std::uint32_t dummyLane = 0;
+        if (!tryReadReg(span.first, span.second, 0x1998, dummyLane))
             continue;   // no kernel-DMA segment on this task
+        if (producer > 1)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: kernel-DMA tasks overrun the "
+                "two chain producers");
+        const std::uint32_t taskCin = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x000c));
+        const std::uint32_t taskCout = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x0010));
+        const std::uint32_t log2Group = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x001c));
+        if (log2Group != 4u && log2Group != 5u)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: unsupported kernel-DMA "
+                "channel interleave group in task register 0x001c");
+        if (taskCin != shapes[producer].reduction || !taskCout ||
+            taskCout > shapes[producer].columns)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: kernel-DMA task geometry "
+                "overruns the producer's weight matrix");
+        std::uint32_t columnStart = 0;
+        if (taskCout < shapes[producer].columns) {
+            std::uint32_t dmaDstOffset = 0;
+            if (tryReadReg(span.first, span.second, 0x1508, dmaDstOffset)) {
+                const std::uint32_t elemStride =
+                    producer == 0 ? shapes[0].rows * 2u : 2u;
+                if (!elemStride || dmaDstOffset % elemStride != 0)
+                    throw std::invalid_argument(
+                        "h14.chain-unrepresentable-edge: split task DMA "
+                        "destination offset is not aligned to channel stride");
+                columnStart = dmaDstOffset / elemStride;
+            } else {
+                const std::uint32_t l2ChannelStride = loadLE32(
+                    program.taskStream,
+                    h14RegisterOffset(program.taskStream, span.first,
+                                      span.second, 0x0538));
+                std::uint32_t l2DstBase = 0;
+                tryReadReg(span.first, span.second, 0x0534, l2DstBase);
+                if (!l2ChannelStride || l2DstBase % l2ChannelStride != 0)
+                    throw std::invalid_argument(
+                        "h14.chain-unrepresentable-edge: split task L2 "
+                        "destination base is not aligned to channel stride");
+                columnStart = l2DstBase / l2ChannelStride;
+            }
         }
+        if (columnStart > shapes[producer].columns - taskCout)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: split task output-channel "
+                "slice exceeds producer columns");
+        for (std::uint32_t c = 0; c != taskCout; ++c) {
+            if (covered[producer][columnStart + c])
+                throw std::invalid_argument(
+                    "h14.chain-unrepresentable-edge: split task output-channel "
+                    "slices overlap");
+            covered[producer][columnStart + c] = 1;
+        }
+        coveredCount[producer] += taskCout;
+        const std::uint32_t group = 1u << log2Group;
+        const std::size_t sliceOffset =
+            static_cast<std::size_t>(columnStart) * taskCin * 2;
+        const std::size_t sliceBytes =
+            static_cast<std::size_t>(taskCout) * taskCin * 2;
+        const MatvecShape taskShape{shapes[producer].rows, taskCin, taskCout};
+        const std::vector<std::uint8_t> taskPacked =
+            packUnbiasedMatvecWeights(taskShape,
+                                      rawWeights[producer] + sliceOffset,
+                                      sliceBytes, group);
+        const std::size_t expectedLaneWeight =
+            taskPacked.size() / matvecLaneCount;
         const std::uint32_t flags = loadLE32(program.taskStream,
             h14RegisterOffset(program.taskStream, span.first, span.second,
                               0xd04));
-        const bool lut = flags & 0x00020000u;
+        const bool lut = (flags & 0x00020000u) != 0;
+        if (lut && lutInputScaleBits != 0x3c00u) {
+            const std::size_t scaleWord = h14RegisterOffset(
+                program.taskStream, span.first, span.second, 0xd10);
+            if (loadLE32(program.taskStream, scaleWord) != 0x00003c00u)
+                throw std::invalid_argument(
+                    "h14.chain-unrepresentable-edge: LUT producer task is not "
+                    "the decoded fp16 1.0 output-scale form");
+            storeLE32(program.taskStream, scaleWord, lutInputScaleBits);
+            ++lutScalePatched;
+        }
         for (std::size_t lane = 0; lane != matvecLaneCount; ++lane) {
             std::size_t weight = loadLE32(program.taskStream,
                 h14RegisterOffset(program.taskStream, span.first, span.second,
@@ -2933,24 +3080,27 @@ Program encodeChainParity(ChainPattern pattern, MatvecShape first,
                 constants.insert(constants.end(), lutTable,
                                  lutTable + lutTableBytes);
             }
-            if (cursor + weight > packed[producer].size())
+            if (weight != expectedLaneWeight)
                 throw std::invalid_argument(
-                    "h14.chain-unrepresentable-edge: kernel-DMA lanes "
-                    "overrun the producer's packed weights");
+                    "h14.chain-unrepresentable-edge: kernel-DMA lane weight "
+                    "size does not match the task's packed weight slice");
+            const std::size_t laneOffset = lane * expectedLaneWeight;
             constants.insert(constants.end(),
-                             packed[producer].data() + cursor,
-                             packed[producer].data() + cursor + weight);
-            cursor += weight;
-            if (cursor == packed[producer].size() && !producer) {
-                producer = 1;
-                cursor = 0;
-            }
+                             taskPacked.data() + laneOffset,
+                             taskPacked.data() + laneOffset + weight);
         }
+        if (coveredCount[producer] == shapes[producer].columns)
+            ++producer;
     }
-    if (!producer || cursor != packed[1].size())
+    if (producer != 2 || coveredCount[0] != shapes[0].columns ||
+        coveredCount[1] != shapes[1].columns)
         throw std::invalid_argument(
             "h14.chain-unrepresentable-edge: kernel-DMA lanes do not consume "
             "the two producers' packed weights exactly");
+    if (lutInputScaleBits != 0x3c00u && lutScalePatched == 0)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: non-unit LUT input scale matched "
+            "no LUT-bearing task");
     program.constants = std::move(constants);
     program.inputs = {
         matvecTensor(5, source->first.rows, source->first.reduction)};

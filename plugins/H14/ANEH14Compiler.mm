@@ -1754,12 +1754,17 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                         sourceOperations[1], @"h14.chain-unrepresentable-edge");
                 table = lut.data();
             }
+            const std::uint16_t lutInputScaleBits =
+                (chainPattern == ane::h14::ChainPattern::MatvecLutMatvec &&
+                 chainUnary == ane::h14::UnaryOperation::Exponential)
+                    ? 0x3dc5u
+                    : 0x3c00u;
             mintedProgram = ane::h14::encodeChainParity(chainPattern,
                 firstShape, secondShape, table,
                 static_cast<const std::uint8_t *>(firstWeights.bytes),
                 firstWeights.length,
                 static_cast<const std::uint8_t *>(secondWeights.bytes),
-                secondWeights.length);
+                secondWeights.length, lutInputScaleBits);
             if (hwx) {
                 payload = encodeHWX(mintedProgram, target.architecture, @[],
                                     error);
