@@ -261,19 +261,23 @@ bool supportsChainParity(ChainPattern pattern, MatvecShape first,
 
 /// Encodes Apple's multi-task chain program for a covered (pattern,
 /// geometry) pair. `firstWeights`/`secondWeights` are the two producers'
-/// [columns, reduction] fp16 constants, spliced into the constant region in
-/// stream order; for the lookup-table pattern `lutTable` is the 128-byte
-/// table `unaryLutTable` returns, replicated at the head of the first
-/// producer's sixteen kernel-DMA lanes (the same layout
-/// `fuseMatmulLutPostOperation` grows). Pass null for the relu and
-/// two-matvec patterns. Throws when the pair is outside the decoded
-/// envelope.
+/// [columns, reduction] fp16 constants, packed per kernel-DMA task using each
+/// task's decoded output-channel slice (`0x0010`) and channel interleave group
+/// (`1 << 0x001c`); for the lookup-table pattern `lutTable` is the 128-byte
+/// table `unaryLutTable` returns, replicated at the head of each LUT-bearing
+/// producer task's sixteen kernel-DMA lanes (the same layout
+/// `fuseMatmulLutPostOperation` grows), and `lutInputScaleBits` carries the
+/// fp16 NE `0xd10` pre-scale applied on those LUT-bearing tasks (defaulting to
+/// `0x3c00` = 1.0; `exp` passes `0x3dc5` = fp16(log2(e)) because Apple's exp
+/// table evaluates 2^x). Pass null for the relu and two-matvec patterns. Throws
+/// when the pair is outside the decoded envelope.
 Program encodeChainParity(ChainPattern pattern, MatvecShape first,
                           MatvecShape second, const std::uint8_t *lutTable,
                           const std::uint8_t *firstWeights,
                           std::size_t firstBytes,
                           const std::uint8_t *secondWeights,
-                          std::size_t secondBytes);
+                          std::size_t secondBytes,
+                          std::uint16_t lutInputScaleBits = 0x3c00u);
 /// Byte lengths of the tasks a task stream carries, in stream order.
 std::vector<std::size_t> taskSizes(const std::vector<std::uint8_t> &stream);
 

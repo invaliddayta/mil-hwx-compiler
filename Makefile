@@ -299,6 +299,7 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h14_relu_fusion.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_matmul_epilogues.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_binary.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_chain_weight_packing_and_exp.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_layernorm_epsilon.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_chain_layernorm_matmul.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_reduce.py $(BUILD)/mil-hwxc
