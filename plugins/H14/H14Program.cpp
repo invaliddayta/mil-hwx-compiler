@@ -1685,9 +1685,15 @@ std::uint32_t exactLog2(std::uint32_t value) {
 }
 
 std::uint32_t peNormBankPad(std::uint32_t channelBytes) {
-    const std::uint32_t rem = channelBytes % 0x400u;
-    if (rem == 0u) return 0x20u;
-    if (rem == 0x200u) return 0x10u;
+    // H14 PE L2 SRAM bank-conflict stride padding for norm row planes:
+    // +32 B on 1024 B bank boundaries, +16 B on odd 512 B half-boundaries.
+    constexpr std::uint32_t kBankStrideBytes = 0x400u;
+    constexpr std::uint32_t kHalfBankStrideBytes = 0x200u;
+    constexpr std::uint32_t kFullBankPadBytes = 0x20u;
+    constexpr std::uint32_t kHalfBankPadBytes = 0x10u;
+    const std::uint32_t rem = channelBytes % kBankStrideBytes;
+    if (rem == 0u) return kFullBankPadBytes;
+    if (rem == kHalfBankStrideBytes) return kHalfBankPadBytes;
     return 0u;
 }
 
@@ -1697,6 +1703,30 @@ void patchH14NormRegister(std::vector<std::uint8_t> &stream, std::size_t offset,
     const std::size_t regOffset =
         h14RegisterOffset(stream, offset, bytes, address);
     storeLE32(stream, regOffset, value);
+}
+
+/// Fail-closed patch for a word inside the fixed 12-word H14 task header.
+/// Header words live before the bitmask-addressed register records and cannot
+/// be located via h14RegisterOffset(); verify bounds and anchor word first.
+void patchH14NormTaskHeaderWord(std::vector<std::uint8_t> &stream,
+                                std::size_t offset, std::size_t bytes,
+                                std::size_t wordIndex,
+                                std::uint32_t expectedAnchorWord,
+                                std::uint32_t value) {
+    constexpr std::size_t kTaskHeaderWords = 12u;
+    const std::size_t relByte = wordIndex * sizeof(std::uint32_t);
+    if (wordIndex >= kTaskHeaderWords ||
+        relByte + sizeof(std::uint32_t) > bytes ||
+        offset + relByte + sizeof(std::uint32_t) > stream.size()) {
+        throw std::logic_error(
+            "H14 norm task header word offset is out of bounds");
+    }
+    const std::uint32_t current = loadLE32(stream, offset + relByte);
+    if (current != expectedAnchorWord) {
+        throw std::logic_error(
+            "H14 norm anchor task header word does not match expected layout");
+    }
+    storeLE32(stream, offset + relByte, value);
 }
 
 void patchLayerNormEpsilon(Program &program, std::uint16_t epsilonBits) {
@@ -1881,7 +1911,12 @@ Program genericLastAxisChannelSoftmaxProgram(const OracleNormTemplate &anchor,
         std::max<std::uint32_t>(16u, (c * 2u + 15u) & ~15u);
     const std::uint32_t totalBytes = cwBytes + redBytes;
     const std::uint32_t t1Reg30 = (s << 4u) | log2W;
+    // Task 2 header word 7 selects the channel-tile mode (0x40001 for c<=8,
+    // 0x50001 for c>8; the c=64, w=128 anchor carries 0x50001).
     const std::uint32_t t2Hdr7 = c <= 8u ? 0x40001u : 0x50001u;
+    // Task 2 reg 0x038 packs the width-reduction shift s = 7 - log2(W) into
+    // nibbles [19:16], [15:12], and [11:8] atop the channel-tile mode base
+    // (0x180001 for c<=8, 0x200001 for c>8).
     const std::uint32_t t2Reg38 =
         (c <= 8u ? 0x180001u : 0x200001u) | (s << 16u) | (s << 12u) | (s << 8u);
 
@@ -1910,7 +1945,8 @@ Program genericLastAxisChannelSoftmaxProgram(const OracleNormTemplate &anchor,
     patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x538, wBytes);
 
     const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
-    storeLE32(program.taskStream, t2Off + 28, t2Hdr7);
+    patchH14NormTaskHeaderWord(program.taskStream, t2Off, t2Bytes, 7, 0x50001u,
+                               t2Hdr7);
     patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
     patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x00c, c);
     patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x010, c);
@@ -2052,7 +2088,16 @@ Program encodeNormParity(NormOperation operation, NormShape shape,
         return genericLastAxisReduceProgram(*anchor, shape);
     } else {
         throw std::invalid_argument(
-            "H14 normalization geometry is outside the decoded parity envelope");
+            "H14 normalization geometry is outside the decoded parity envelope "
+            "(op=" + std::to_string(static_cast<unsigned>(operation)) +
+            ", in=" + std::to_string(shape.input.channels) + "x" +
+            std::to_string(shape.input.height) + "x" +
+            std::to_string(shape.input.width) +
+            ", out=" + std::to_string(shape.output.channels) + "x" +
+            std::to_string(shape.output.height) + "x" +
+            std::to_string(shape.output.width) +
+            ", axisMask=" + std::to_string(shape.axisMask) +
+            ", keepDims=" + std::to_string(shape.keepDims ? 1u : 0u) + ")");
     }
     if (operation == NormOperation::LayerNorm)
         patchLayerNormEpsilon(program, epsilonBits);
