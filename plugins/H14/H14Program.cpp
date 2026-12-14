@@ -2189,10 +2189,10 @@ void fuseMatmulLutPostOperation(Program &program, const std::uint8_t *table) {
     const auto word = h14RegisterOffset(program.taskStream, span.first,
                                         span.second, 0xd04);
     const auto value = loadLE32(program.taskStream, word);
-    if (value != 0x00101c00)
+    if (value != 0x00101c00 && value != 0x00101c10)
         throw std::invalid_argument(
-            "h14.chain-unrepresentable-edge: matmul compute task is not the "
-            "decoded no-post-operation form 0x00101c00");
+            "h14.chain-unrepresentable-edge: matmul compute task is not a "
+            "decoded no-post-operation form (0x00101c00 or 0x00101c10)");
     storeLE32(program.taskStream, word, value | 0x00020000u);
     std::vector<std::uint8_t> constants;
     constants.reserve(program.constants.size() +
