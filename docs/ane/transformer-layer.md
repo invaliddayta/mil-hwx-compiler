@@ -71,6 +71,10 @@ The feed-forward block `matmul -> activation -> matmul` is **two compute tasks**
 
 A residual around a whole sub-block costs exactly one extra task over the sub-block itself, identical on both targets: 10 against attention's 9 (`chain_resattn_s64_d256`, `chain_resattn_s128_d256`), 5 against the feed-forward's 3 or 4 (`chain_resffn_d256_s64`), at every width measured. The `x + relu(x)` single-task collapse (`chain_res_relu_d256`, `chain_res_relu_d1024`) is the elementwise engine's own clamp post-operation, not a general add fusion; the `gelu` and `silu` residuals cost two tasks because they need their table (`chain_res_gelu_d256`, `chain_res_silu_d256`). **Evidence: high.** See the residual table in [fusion-rules.md](../../research/fusion-rules.md) §3 and the chain section of [oracle-envelope.md](../../research/oracle-envelope.md) §5.
 
+On H14, `--schedule chain` emits one program for `add(x, act(x))` in either operand order. It requires a single fp16 `[1,C,H,W]` input, the same shape at both results, and explicit `EXACT` mode for GELU. The encoder requires `C` divisible by 32: for `1×1`, `128 ≤ C ≤ 1024`; for square `4×4` or `8×8` tiles, `C·H ≤ 512`. These bounds keep the spatial surface within 32 KiB at a 64-byte row stride. There is no externally bound intermediate. HWX output assigns boundary BARs 4–5 in MIL symbol order; ANEC output always uses canonical H14 indices (`output = BAR 4`, `input = BAR 5`) regardless of symbol names.
+
+The 12 decoded residual cases cover `C=256,768,1024` at `1×1` and `C=64` at `8×8`, for each activation. The parity test compares the full reconstructed ANEC and both HWX text sections and decoded descriptors. This is not whole-file HWX identity: the writer emits its own compiler metadata. The off-oracle `1×1` (`C=128,512`) and `4×4` (`C=32,64,128`) sizes have no Apple residual oracle in the corpus, though both regimes execute accurately on M2 (`T8112`) ANE hardware.
+
 ## Whole blocks and stacks
 
 | Case | Tasks H13/H14 | H13 task sizes | Constant H13/H14 | Scratch H13/H14 |
