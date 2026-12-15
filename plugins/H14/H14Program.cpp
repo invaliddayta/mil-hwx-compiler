@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -979,6 +980,53 @@ bool supportsMatvecParity(Generation generation, MatvecShape shape) {
            genericMatvecShape(generation, shape);
 }
 
+namespace {
+
+std::vector<std::uint8_t> packUnbiasedMatvecWeights(MatvecShape shape,
+                                                    const std::uint8_t *weights,
+                                                    std::size_t weightBytes,
+                                                    std::uint32_t group) {
+    constexpr std::uint32_t kLanes = 16;
+    if (!weights)
+        throw std::invalid_argument("H14 matvec weights must not be null");
+    if (!shape.reduction || !group || shape.columns < group * kLanes ||
+        shape.columns % (group * kLanes) != 0)
+        throw std::invalid_argument(
+            "H14 matvec packing requires a positive reduction and columns "
+            "divisible by group * 16");
+    if (weightBytes !=
+        static_cast<std::size_t>(shape.reduction) * shape.columns * 2)
+        throw std::invalid_argument(
+            "H14 matvec requires columns * reduction fp16 weights");
+    // Apple interleaves `group` weight rows at halfword granularity, packs
+    // each group of rows as one contiguous reduction-major plane, and orders
+    // the planes across the 16 KDMA lanes by the low four bits of the group
+    // index. Single-task matmuls use group=min(16, columns/16) (0x001c <= 4);
+    // multi-matvec chain producer tasks can also select group=32 (0x001c = 5).
+    const std::uint32_t groups = shape.columns / group;
+    const std::uint32_t planesPerLane = groups / kLanes;
+    std::vector<std::uint8_t> packed(weightBytes);
+    for (std::uint32_t column = 0; column != shape.columns; ++column) {
+        const std::uint32_t plane = column / group;
+        const std::uint32_t destinationPlane =
+            (plane % kLanes) * planesPerLane + plane / kLanes;
+        std::size_t destination =
+            (static_cast<std::size_t>(destinationPlane) * shape.reduction *
+                 group + column % group) * 2;
+        std::size_t source =
+            static_cast<std::size_t>(column) * shape.reduction * 2;
+        for (std::uint32_t index = 0; index != shape.reduction; ++index) {
+            packed[destination] = weights[source];
+            packed[destination + 1] = weights[source + 1];
+            destination += static_cast<std::size_t>(group) * 2;
+            source += 2;
+        }
+    }
+    return packed;
+}
+
+} // namespace
+
 std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
                                             const std::uint8_t *weights,
                                             std::size_t weightBytes,
@@ -1042,30 +1090,8 @@ std::vector<std::uint8_t> packMatvecWeights(MatvecShape shape,
         }
         return packed;
     }
-    // Apple interleaves `group` weight rows at halfword granularity, packs
-    // each group of rows as one contiguous reduction-major plane, and orders
-    // the planes by the low four bits of the group index. Identical to the
-    // H13 permutation: research/mint_h14_matvec_probes.py rebuilds all 125
-    // known-weight H14 probe sections byte-for-byte from this rule.
     const std::uint32_t group = std::min<std::uint32_t>(16, shape.columns / 16);
-    const std::uint32_t groups = shape.columns / group;
-    std::vector<std::uint8_t> packed(weightBytes);
-    for (std::uint32_t column = 0; column != shape.columns; ++column) {
-        const std::uint32_t plane = column / group;
-        const std::uint32_t destinationPlane =
-            (plane % 16) * (groups / 16) + plane / 16;
-        std::size_t destination =
-            (static_cast<std::size_t>(destinationPlane) * shape.reduction *
-                 group + column % group) * 2;
-        std::size_t source = static_cast<std::size_t>(column) * shape.reduction * 2;
-        for (std::uint32_t index = 0; index != shape.reduction; ++index) {
-            packed[destination] = weights[source];
-            packed[destination + 1] = weights[source + 1];
-            destination += static_cast<std::size_t>(group) * 2;
-            source += 2;
-        }
-    }
-    return packed;
+    return packUnbiasedMatvecWeights(shape, weights, weightBytes, group);
 }
 
 Program encodeMatvecParity(Generation generation, MatvecShape shape,
@@ -1195,6 +1221,104 @@ Program encodeAttentionParity(ElementwiseShape geometry, std::uint16_t scaleBits
         return program;
     }
     throw std::invalid_argument("H14 attention geometry is outside the decoded envelope");
+}
+
+bool supportsResidualActivation(UnaryOperation op, ElementwiseShape s) {
+    if (op != UnaryOperation::Relu && op != UnaryOperation::Gelu &&
+        op != UnaryOperation::Silu) return false;
+    // Stay in the two observed L2 bank-padding regimes. Below C128 the
+    // NE vector form can change lane mode; above C1024 a larger live span
+    // would be required. Bound dimensions before multiplying them.
+    if (!s.channels || s.channels > 1024 || s.channels % 32) return false;
+    if (s.height == 1 && s.width == 1) return s.channels >= 128;
+    // Limit the physical surface to the measured 32 KiB spatial tile.
+    return s.width == s.height && (s.width == 4 || s.width == 8) &&
+           s.height * s.channels <= 512;
+}
+
+Program encodeResidualActivation(UnaryOperation op, ElementwiseShape shape,
+                                 bool inputFirst) {
+    if (!supportsResidualActivation(op, shape))
+        throw std::invalid_argument("H14 residual activation outside single-tile envelope");
+    const auto [c, h, w] = shape;
+    const bool spatial = h != 1, lut = op != UnaryOperation::Relu;
+    const uint32_t hw = h << 16 | w, plane = 64 * h;
+    const uint32_t packed = 16 * c;
+    const uint32_t pitch = packed + (c % 64 ? 16 : 32);
+    const uint32_t span = h * pitch, split = spatial ? span : 2 * c;
+    const uint32_t input = inputFirst ? 4 : 5, output = 9 - input;
+    const uint32_t peMode = 4 | (__builtin_ctz(w) << 4);
+    // The vector LUT task keeps the skip operand compact (2*C); the PE
+    // then writes after both it and the packed activation. Spatial tasks
+    // use two equally pitched L2 surfaces, with no intermediate BAR.
+    const uint32_t descriptor = lut ? (spatial ? 0 : c * 9 / 2048) :
+        c * h * 9 / (spatial ? 2048 : 1024);
+    std::vector<uint32_t> text(4, 0); // zero-size prefix
+    auto emit = [&](std::initializer_list<uint32_t> words) {
+        text.insert(text.end(), words);
+    };
+    auto relocate = [&](uint32_t address, uint32_t slot) {
+        emit({0x20008000u | (slot << 23) | (address / 4), 0, 0});
+    };
+    size_t start = text.size();
+    auto finish = [&]() { text[start] |= uint32_t(text.size() - start) << 16; };
+    if (lut) {
+        emit({0, descriptor, 8, 0, 0xfff868, 0, 1, 0x50001});
+        emit({0x640, 0x10240, 0x84000679, 0x21, 128}); // kernel DMA
+        if (spatial) {
+            emit({0xb32e0000, hw, c, c, hw, 0, 0x14001, h, 0x244401, 0x100000});
+            emit({0x80310440, 0xe21, 0xce, 64, plane});
+        } else {
+            emit({0xb30e0000, hw, c, c, hw, 0x84001, h, 0x30200001, 0x100000});
+            emit({0x80210440, 0xe21, 0xce, plane});
+        }
+        emit({0x454, 0x01002031});
+        emit({spatial ? 0x9a0f8141u : 0x820f8141u, 0x500171, split, 16,
+              spatial ? pitch : packed, packed, packed, 0x500170});
+        if (spatial) emit({16, pitch});
+        emit({0x80048340, 0x10082, 0x121c0c, 0x3c00}); // NE lookup
+        emit({0x20808680, 0, 0, 0x2080067d, 0});
+        relocate(0x1110, input);
+        finish();
+        text.resize((text.size() + 3) & ~size_t(3), 0);
+        start = text.size();
+    }
+    emit({lut ? 1u : 0u, lut ? (spatial ? 0 : c * 3 / 2048) : descriptor,
+          lut ? 0x22u : 0x2au, 0, 0xfff868, 0, 0, 1});
+    emit({0x640, 0x80});
+    emit({lut && !spatial ? 0xbe0e0000u : 0xb60e0000u, hw, c, c, hw, h, peMode});
+    if (lut && !spatial) emit({0x200});
+    emit({lut ? 0x31u : 0x33u, 0});
+    if (!lut) {
+        emit({0x18440, 0xe21, 0xe20, 0xce, 0xce}); // dual read of the input
+        if (spatial) emit({0xb0308446, 64, plane, 64, plane});
+        else emit({0x98100447, plane, plane});
+        emit({0x01002031, 0x01002031});
+        emit({0x8ffe8140, 16, 0x01500172, 16, pitch, packed, packed, span,
+              16, pitch, packed, packed, 0x0050017a, 2 * span});
+    } else {
+        emit({spatial ? 0x86638141u : 0x86018141u, 0x130, split, 16});
+        if (spatial) emit({pitch, 16, pitch});
+        emit({0x14a, split + (spatial ? span : packed)});
+    }
+    emit({0x240, 0x80000}); // PE add
+    emit({spatial ? 0x804c0540u : 0x80480540u, lut ? 0x01010e31u : 0x01000e31u});
+    if (spatial) emit({64});
+    emit({plane, 0x01302031});
+    // The short ReLU form and the spatial LUT consumer each have two
+    // dummy writes to TDMA destination 0x1524 before their relocations.
+    if (spatial == lut) emit({0x549, 0xdead, 0x549, 0xdead});
+    if (!lut) { relocate(0x1110, input); relocate(0x1128, input); }
+    relocate(0x1508, output);
+    finish();
+    const uint32_t tasks = lut ? 2 : 1;
+    Program p = streamProgram(text.data(), text.size(), tasks, tasks * 0x11, descriptor);
+    p.constants = lut ? unaryLutTable(op) : std::vector<uint8_t>(tileBytes, 0);
+    if (lut && p.constants.size() != 128)
+        throw std::logic_error("H14 residual activation is missing its unary table");
+    p.inputs = {elementwiseTensor(input, shape)};
+    p.output = elementwiseTensor(output, shape);
+    return p;
 }
 
 bool supportsExpScaledChainParity(std::uint32_t channels) {
@@ -1708,6 +1832,373 @@ Program genericSpatialNormProgram(NormOperation operation, NormShape shape) {
     return program;
 }
 
+bool isPowerOfTwo(std::uint32_t value) {
+    return value != 0u && (value & (value - 1u)) == 0u;
+}
+
+std::uint32_t exactLog2(std::uint32_t value) {
+    std::uint32_t shift = 0;
+    while (value > 1u) {
+        value >>= 1u;
+        ++shift;
+    }
+    return shift;
+}
+
+std::uint32_t peNormBankPad(std::uint32_t channelBytes) {
+    // H14 PE L2 SRAM bank-conflict stride padding for norm row planes:
+    // +32 B on 1024 B bank boundaries, +16 B on odd 512 B half-boundaries.
+    constexpr std::uint32_t kBankStrideBytes = 0x400u;
+    constexpr std::uint32_t kHalfBankStrideBytes = 0x200u;
+    constexpr std::uint32_t kFullBankPadBytes = 0x20u;
+    constexpr std::uint32_t kHalfBankPadBytes = 0x10u;
+    const std::uint32_t rem = channelBytes % kBankStrideBytes;
+    if (rem == 0u) return kFullBankPadBytes;
+    if (rem == kHalfBankStrideBytes) return kHalfBankPadBytes;
+    return 0u;
+}
+
+void patchH14NormRegister(std::vector<std::uint8_t> &stream, std::size_t offset,
+                          std::size_t bytes, std::uint32_t address,
+                          std::uint32_t value) {
+    const std::size_t regOffset =
+        h14RegisterOffset(stream, offset, bytes, address);
+    storeLE32(stream, regOffset, value);
+}
+
+/// Fail-closed patch for a word inside the fixed 12-word H14 task header.
+/// Header words live before the bitmask-addressed register records and cannot
+/// be located via h14RegisterOffset(); verify bounds and anchor word first.
+void patchH14NormTaskHeaderWord(std::vector<std::uint8_t> &stream,
+                                std::size_t offset, std::size_t bytes,
+                                std::size_t wordIndex,
+                                std::uint32_t expectedAnchorWord,
+                                std::uint32_t value) {
+    constexpr std::size_t kTaskHeaderWords = 12u;
+    const std::size_t relByte = wordIndex * sizeof(std::uint32_t);
+    if (wordIndex >= kTaskHeaderWords ||
+        relByte + sizeof(std::uint32_t) > bytes ||
+        offset + relByte + sizeof(std::uint32_t) > stream.size()) {
+        throw std::logic_error(
+            "H14 norm task header word offset is out of bounds");
+    }
+    const std::uint32_t current = loadLE32(stream, offset + relByte);
+    if (current != expectedAnchorWord) {
+        throw std::logic_error(
+            "H14 norm anchor task header word does not match expected layout");
+    }
+    storeLE32(stream, offset + relByte, value);
+}
+
+void patchLayerNormEpsilon(Program &program, std::uint16_t epsilonBits) {
+    if (epsilonBits == 0x00a8u) return;
+    std::size_t matchedOffset = 0;
+    std::size_t matches = 0;
+    for (std::uint32_t task = 0; task != program.taskCount; ++task) {
+        const auto span = h14TaskSpan(program.taskStream, task);
+        std::size_t word = 0;
+        if (findH14RegisterOffset(program.taskStream, span.first, span.second,
+                                  0x908, word) &&
+            loadLE32(program.taskStream, word) == 0x3c0000a8u) {
+            matchedOffset = word;
+            ++matches;
+        }
+    }
+    if (matches != 1)
+        throw std::logic_error(
+            "H14 layer_norm stream does not carry a unique 0x908 epsilon word");
+    storeLE32(program.taskStream, matchedOffset,
+              0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) LayerNorm on {1, 1, W} for
+/// power-of-two widths 32..2048. Verified word-for-word against all 3 decoded
+/// {1, 1, 64/128/512} oracles (3 tasks, 101 words, udw=0).
+const OracleNormTemplate *genericLastAxisLayerNormAnchor(
+    NormOperation operation, NormShape shape) {
+    if (operation != NormOperation::LayerNorm || shape.axisMask != 0x08u ||
+        !shape.keepDims)
+        return nullptr;
+    if (!sameShape(shape.input, shape.output)) return nullptr;
+    if (shape.input.channels != 1u || shape.input.height != 1u) return nullptr;
+    const std::uint32_t w = shape.input.width;
+    if (!isPowerOfTwo(w) || w < 32u || w > 2048u) return nullptr;
+    const NormShape anchorShape{{1, 1, 512}, {1, 1, 512}, 0x08u, true};
+    const auto *anchor = normTemplate(NormOperation::LayerNorm, anchorShape);
+    return (anchor && anchor->taskCount == 3u) ? anchor : nullptr;
+}
+
+Program genericLastAxisLayerNormProgram(const OracleNormTemplate &anchor,
+                                        NormShape shape,
+                                        std::uint16_t epsilonBits) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t log2W = exactLog2(w);
+    const std::uint32_t dims = 0x10000u | w;
+    const std::uint32_t wBytes = w * 2u;
+    const std::uint32_t invW = fp32Bits(1.0f / static_cast<float>(w));
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x90c, invW);
+
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x90c, invW);
+
+    const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x534, wBytes + 0x40u);
+
+    patchLayerNormEpsilon(program, epsilonBits);
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) Softmax on {1, 1, W} for
+/// power-of-two widths 128..2048. Verified word-for-word against both decoded
+/// {1, 1, 128/512} oracles (5 tasks, 181 words, udw=0).
+const OracleNormTemplate *genericLastAxisVectorSoftmaxAnchor(
+    NormOperation operation, NormShape shape) {
+    if (operation != NormOperation::Softmax || shape.axisMask != 0x08u ||
+        !shape.keepDims)
+        return nullptr;
+    if (!sameShape(shape.input, shape.output)) return nullptr;
+    if (shape.input.channels != 1u || shape.input.height != 1u) return nullptr;
+    const std::uint32_t w = shape.input.width;
+    if (!isPowerOfTwo(w) || w < 128u || w > 2048u) return nullptr;
+    const NormShape anchorShape{{1, 1, 512}, {1, 1, 512}, 0x08u, true};
+    const auto *anchor = normTemplate(NormOperation::Softmax, anchorShape);
+    return (anchor && anchor->taskCount == 5u) ? anchor : nullptr;
+}
+
+Program genericLastAxisVectorSoftmaxProgram(const OracleNormTemplate &anchor,
+                                            NormShape shape) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t log2W = exactLog2(w);
+    const std::uint32_t dims = 0x10000u | w;
+    const std::uint32_t wBytes = w * 2u;
+    const std::uint32_t bufBytes = wBytes + 0x10u;
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x508, bufBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, wBytes);
+
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x508, bufBytes);
+
+    const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x014, dims);
+
+    const auto [t3Off, t3Bytes] = h14TaskSpan(program.taskStream, 3);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x030, log2W);
+
+    const auto [t4Off, t4Bytes] = h14TaskSpan(program.taskStream, 4);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x534, bufBytes);
+
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) Softmax on {C, 1, W} for
+/// W in {32, 64, 128} and C in {8} U {16*k} within the proven 16 KiB zero-UDW
+/// envelope (C * W * 2 <= 0x4000). Verified word-for-word against all 5
+/// decoded {8/32/64, 1, 32/64/128} oracles (5 tasks, 193 words, udw=0).
+const OracleNormTemplate *genericLastAxisChannelSoftmaxAnchor(
+    NormOperation operation, NormShape shape) {
+    if (operation != NormOperation::Softmax || shape.axisMask != 0x08u ||
+        !shape.keepDims)
+        return nullptr;
+    if (!sameShape(shape.input, shape.output)) return nullptr;
+    if (shape.input.height != 1u) return nullptr;
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    if (w != 32u && w != 64u && w != 128u) return nullptr;
+    if (c != 8u && (c < 16u || c % 16u != 0u)) return nullptr;
+    if (static_cast<std::uint64_t>(c) * w * 2u > 0x4000u) return nullptr;
+    const NormShape anchorShape{{64, 1, 128}, {64, 1, 128}, 0x08u, true};
+    const auto *anchor = normTemplate(NormOperation::Softmax, anchorShape);
+    return (anchor && anchor->taskCount == 5u) ? anchor : nullptr;
+}
+
+Program genericLastAxisChannelSoftmaxProgram(const OracleNormTemplate &anchor,
+                                             NormShape shape) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t log2W = exactLog2(w);
+    const std::uint32_t s = 7u - log2W;
+    const std::uint32_t dims = 0x10000u | w;
+    const std::uint32_t wBytes = w * 2u;
+    const std::uint32_t cwBytes = c * wBytes;
+    const std::uint32_t redBytes =
+        std::max<std::uint32_t>(16u, (c * 2u + 15u) & ~15u);
+    const std::uint32_t totalBytes = cwBytes + redBytes;
+    const std::uint32_t t1Reg30 = (s << 4u) | log2W;
+    // Task 2 header word 7 selects the channel-tile mode (0x40001 for c<=8,
+    // 0x50001 for c>8; the c=64, w=128 anchor carries 0x50001).
+    const std::uint32_t t2Hdr7 = c <= 8u ? 0x40001u : 0x50001u;
+    // Task 2 reg 0x038 packs the width-reduction shift s = 7 - log2(W) into
+    // nibbles [19:16], [15:12], and [11:8] atop the channel-tile mode base
+    // (0x180001 for c<=8, 0x200001 for c>8).
+    const std::uint32_t t2Reg38 =
+        (c <= 8u ? 0x180001u : 0x200001u) | (s << 16u) | (s << 12u) | (s << 8u);
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x508, totalBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, cwBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, cwBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, cwBytes);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x111c, wBytes);
+
+    const auto [t1Off, t1Bytes] = h14TaskSpan(program.taskStream, 1);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x030, t1Reg30);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x508, totalBytes);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x534, redBytes);
+    patchH14NormRegister(program.taskStream, t1Off, t1Bytes, 0x538, wBytes);
+
+    const auto [t2Off, t2Bytes] = h14TaskSpan(program.taskStream, 2);
+    patchH14NormTaskHeaderWord(program.taskStream, t2Off, t2Bytes, 7, 0x50001u,
+                               t2Hdr7);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x038, t2Reg38);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x508, redBytes);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x50c, wBytes);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x534, redBytes);
+    patchH14NormRegister(program.taskStream, t2Off, t2Bytes, 0x538, wBytes);
+
+    const auto [t3Off, t3Bytes] = h14TaskSpan(program.taskStream, 3);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x508, redBytes);
+    patchH14NormRegister(program.taskStream, t3Off, t3Bytes, 0x50c, wBytes);
+
+    const auto [t4Off, t4Bytes] = h14TaskSpan(program.taskStream, 4);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x000, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x014, dims);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x030, log2W);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x51c, redBytes);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x520, wBytes);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x534, totalBytes);
+    patchH14NormRegister(program.taskStream, t4Off, t4Bytes, 0x1514, wBytes);
+
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
+/// Generic H14 last-axis (axis=3, axisMask=0x08) Reduce{Sum,Mean,Max} on
+/// {C, 1, W} -> {C, 1, 1} for W in {64, 128} and C >= 8 (multiple of 8) within
+/// the proven 8 KiB zero-UDW envelope (C * W * 2 <= 0x2000). Verified
+/// word-for-word against all 9 decoded {8/64, 1, 64} and {8, 1, 128} oracles.
+const OracleNormTemplate *genericLastAxisReduceAnchor(NormOperation operation,
+                                                      NormShape shape) {
+    if (operation != NormOperation::ReduceSum &&
+        operation != NormOperation::ReduceMean &&
+        operation != NormOperation::ReduceMax)
+        return nullptr;
+    if (shape.axisMask != 0x08u || !shape.keepDims) return nullptr;
+    if (shape.input.height != 1u) return nullptr;
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    if (w != 64u && w != 128u) return nullptr;
+    if (c < 8u || c % 8u != 0u) return nullptr;
+    if (!sameShape(shape.output, ElementwiseShape{c, 1u, 1u})) return nullptr;
+    if (static_cast<std::uint64_t>(c) * w * 2u > 0x2000u) return nullptr;
+    const std::uint32_t anchorC = w == 64u ? 64u : 8u;
+    const NormShape anchorShape{{anchorC, 1u, w}, {anchorC, 1u, 1u}, 0x08u, true};
+    const auto *anchor = normTemplate(operation, anchorShape);
+    return (anchor && anchor->taskCount == 1u) ? anchor : nullptr;
+}
+
+Program genericLastAxisReduceProgram(const OracleNormTemplate &anchor,
+                                     NormShape shape) {
+    Program program = streamProgram(anchor.text, anchor.textWords,
+                                    anchor.taskCount, anchor.programRecordCount,
+                                    anchor.unresolvedDescriptorWord);
+    const std::uint32_t c = shape.input.channels;
+    const std::uint32_t w = shape.input.width;
+    const std::uint32_t r514 = w == 64u ? c * 0x80u : c * 0x40u;
+    const std::uint32_t r510 = r514 + peNormBankPad(r514);
+    // r534 is a bank-quarter-scaled copy of r510 on w=128. Both relations are
+    // measured, not fitted: r534 == r510 in the decoded {1,1,64}, {8,1,64},
+    // and {64,1,64} oracles, and r534 == 4 * r510 in the decoded {1,1,128}
+    // (0x40 -> 0x100) and {8,1,128} (0x210 -> 0x840) oracles.
+    const std::uint32_t r534 = w == 64u ? r510 : r510 * 4u;
+
+    const auto [t0Off, t0Bytes] = h14TaskSpan(program.taskStream, 0);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x00c, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x010, c);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x510, r510);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x514, r514);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x518, r514);
+    patchH14NormRegister(program.taskStream, t0Off, t0Bytes, 0x534, r534);
+
+    program.constants = normConstants(anchor.constants, anchor.constantBytes);
+    program.scratchDescriptorWord = anchor.scratchDescriptorWord;
+    program.inputs = {elementwiseTensor(5, shape.input)};
+    program.output = elementwiseTensor(4, shape.output);
+    return program;
+}
+
 } // namespace
 
 bool supportsNormParity(NormOperation operation, NormShape shape,
@@ -1717,7 +2208,11 @@ bool supportsNormParity(NormOperation operation, NormShape shape,
         return false;
     return normTemplate(operation, shape) != nullptr ||
            genericReduceShape(operation, shape) ||
-           genericSpatialNormAnchor(operation, shape) != nullptr;
+           genericSpatialNormAnchor(operation, shape) != nullptr ||
+           genericLastAxisLayerNormAnchor(operation, shape) != nullptr ||
+           genericLastAxisVectorSoftmaxAnchor(operation, shape) != nullptr ||
+           genericLastAxisChannelSoftmaxAnchor(operation, shape) != nullptr ||
+           genericLastAxisReduceAnchor(operation, shape) != nullptr;
 }
 
 Program encodeNormParity(NormOperation operation, NormShape shape,
@@ -1737,32 +2232,36 @@ Program encodeNormParity(NormOperation operation, NormShape shape,
         program.inputs = {elementwiseTensor(5, source->input)};
         program.output = elementwiseTensor(4, source->output);
     } else if (genericReduceShape(operation, shape)) {
-        program = genericReduceProgram(operation, shape);
+        return genericReduceProgram(operation, shape);
     } else if (genericSpatialNormAnchor(operation, shape) != nullptr) {
         program = genericSpatialNormProgram(operation, shape);
+    } else if (const auto *anchor =
+                   genericLastAxisLayerNormAnchor(operation, shape)) {
+        return genericLastAxisLayerNormProgram(*anchor, shape, epsilonBits);
+    } else if (const auto *anchor =
+                   genericLastAxisVectorSoftmaxAnchor(operation, shape)) {
+        return genericLastAxisVectorSoftmaxProgram(*anchor, shape);
+    } else if (const auto *anchor =
+                   genericLastAxisChannelSoftmaxAnchor(operation, shape)) {
+        return genericLastAxisChannelSoftmaxProgram(*anchor, shape);
+    } else if (const auto *anchor =
+                   genericLastAxisReduceAnchor(operation, shape)) {
+        return genericLastAxisReduceProgram(*anchor, shape);
     } else {
         throw std::invalid_argument(
-            "H14 normalization geometry is outside the decoded parity envelope");
+            "H14 normalization geometry is outside the decoded parity envelope "
+            "(op=" + std::to_string(static_cast<unsigned>(operation)) +
+            ", in=" + std::to_string(shape.input.channels) + "x" +
+            std::to_string(shape.input.height) + "x" +
+            std::to_string(shape.input.width) +
+            ", out=" + std::to_string(shape.output.channels) + "x" +
+            std::to_string(shape.output.height) + "x" +
+            std::to_string(shape.output.width) +
+            ", axisMask=" + std::to_string(shape.axisMask) +
+            ", keepDims=" + std::to_string(shape.keepDims ? 1u : 0u) + ")");
     }
-    if (operation == NormOperation::LayerNorm && epsilonBits != 0x00a8u) {
-        std::size_t matchedOffset = 0;
-        std::size_t matches = 0;
-        for (std::uint32_t task = 0; task != program.taskCount; ++task) {
-            const auto span = h14TaskSpan(program.taskStream, task);
-            std::size_t word = 0;
-            if (findH14RegisterOffset(program.taskStream, span.first,
-                                      span.second, 0x908, word) &&
-                loadLE32(program.taskStream, word) == 0x3c0000a8u) {
-                matchedOffset = word;
-                ++matches;
-            }
-        }
-        if (matches != 1)
-            throw std::logic_error(
-                "H14 layer_norm stream does not carry a unique 0x908 epsilon word");
-        storeLE32(program.taskStream, matchedOffset,
-                  0x3c000000u | static_cast<std::uint32_t>(epsilonBits));
-    }
+    if (operation == NormOperation::LayerNorm)
+        patchLayerNormEpsilon(program, epsilonBits);
     return program;
 }
 
@@ -2546,38 +3045,160 @@ Program encodeChainParity(ChainPattern pattern, MatvecShape first,
                           const std::uint8_t *firstWeights,
                           std::size_t firstBytes,
                           const std::uint8_t *secondWeights,
-                          std::size_t secondBytes) {
+                          std::size_t secondBytes,
+                          std::uint16_t lutInputScaleBits) {
     const OracleChainTemplate *source = chainTemplate(pattern, first, second);
     if (!source)
         throw std::invalid_argument(
             "h14.chain-outside-envelope: this multi-matvec chain is outside "
             "the decoded parity envelope");
+    if ((lutInputScaleBits & 0x7c00u) == 0x7c00u)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: LUT input scale must be a finite "
+            "fp16 value");
+    if (lutInputScaleBits != 0x3c00u &&
+        pattern != ChainPattern::MatvecLutMatvec)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: non-unit LUT input scale requires "
+            "the lookup-table chain pattern");
+    const MatvecShape shapes[] = {source->first, source->second};
+    const std::uint8_t *rawWeights[] = {firstWeights, secondWeights};
+    const std::size_t rawBytes[] = {firstBytes, secondBytes};
+    for (std::size_t p = 0; p != 2; ++p) {
+        if (!rawWeights[p])
+            throw std::invalid_argument("H14 matvec weights must not be null");
+        const std::size_t expected =
+            static_cast<std::size_t>(shapes[p].columns) *
+            shapes[p].reduction * 2;
+        if (rawBytes[p] != expected)
+            throw std::invalid_argument(
+                "H14 matvec requires columns * reduction fp16 weights");
+    }
     Program program = streamProgram(source->text, source->textWords,
                                     source->taskCount,
                                     source->programRecordCount,
                                     source->unresolvedDescriptorWord);
     program.scratchDescriptorWord = source->scratchDescriptorWord;
-    const std::vector<std::uint8_t> packed[] = {
-        packMatvecWeights(source->first, firstWeights, firstBytes),
-        packMatvecWeights(source->second, secondWeights, secondBytes)};
-    // The constant region follows each kernel-DMA task's own lane map: lane
-    // sizes at 0x1998 + lane*4 carry the weight bytes plus the 128-byte
-    // lookup table when the task's NE word 0xd04 sets the LUT bit, and the
-    // lanes consume the two producers' packed weights in stream order.
+    // Each kernel-DMA task packs its own output-channel slice (`0x0010`) of
+    // the active producer using the task's decoded channel interleave group
+    // (`1 << 0x001c`, where 4 = 16-channel group and 5 = 32-channel group),
+    // and prepends the 128-byte lookup table to each of its 16 KDMA lanes when
+    // NE word `0xd04` sets the LUT bit. When Apple splits a producer across
+    // multiple tasks (e.g. d512_s256 in L2 or d512_s512 via scratch DRAM), the
+    // tasks may run out of channel order; the task's destination base register
+    // (`0x0534 / 0x0538` for L2 writes, `0x1508 / (rows * 2)` for intermediate
+    // scratch writes, or `0x1508 / 2` for final output writes) identifies the
+    // exact output-channel start offset. On LUT-bearing tasks with a non-unit
+    // pre-scale (e.g. `exp` passing fp16(log2(e)) = 0x3dc5), NE word `0xd10`
+    // is patched from its decoded 1.0 default `0x3c00`.
+    auto tryReadReg = [&](std::size_t taskStart, std::size_t taskEnd,
+                          std::uint32_t reg, std::uint32_t &value) -> bool {
+        try {
+            value = loadLE32(program.taskStream,
+                             h14RegisterOffset(program.taskStream, taskStart,
+                                               taskEnd, reg));
+            return true;
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    };
     std::vector<std::uint8_t> constants;
-    std::size_t producer = 0, cursor = 0;
+    std::size_t producer = 0;
+    std::vector<std::uint8_t> covered[2] = {
+        std::vector<std::uint8_t>(shapes[0].columns, 0),
+        std::vector<std::uint8_t>(shapes[1].columns, 0)};
+    std::uint32_t coveredCount[2] = {0, 0};
+    std::size_t lutScalePatched = 0;
     for (std::uint32_t index = 0; index != source->taskCount; ++index) {
         const auto span = h14TaskSpan(program.taskStream, index);
-        try {
-            h14RegisterOffset(program.taskStream, span.first, span.second,
-                              0x1998);
-        } catch (const std::invalid_argument &) {
+        std::uint32_t dummyLane = 0;
+        if (!tryReadReg(span.first, span.second, 0x1998, dummyLane))
             continue;   // no kernel-DMA segment on this task
+        if (producer > 1)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: kernel-DMA tasks overrun the "
+                "two chain producers");
+        const std::uint32_t taskCin = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x000c));
+        const std::uint32_t taskCout = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x0010));
+        const std::uint32_t log2Group = loadLE32(program.taskStream,
+            h14RegisterOffset(program.taskStream, span.first, span.second,
+                              0x001c));
+        if (log2Group != 4u && log2Group != 5u)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: unsupported kernel-DMA "
+                "channel interleave group in task register 0x001c");
+        if (taskCin != shapes[producer].reduction || !taskCout ||
+            taskCout > shapes[producer].columns)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: kernel-DMA task geometry "
+                "overruns the producer's weight matrix");
+        std::uint32_t columnStart = 0;
+        if (taskCout < shapes[producer].columns) {
+            std::uint32_t dmaDstOffset = 0;
+            if (tryReadReg(span.first, span.second, 0x1508, dmaDstOffset)) {
+                const std::uint32_t elemStride =
+                    producer == 0 ? shapes[0].rows * 2u : 2u;
+                if (!elemStride || dmaDstOffset % elemStride != 0)
+                    throw std::invalid_argument(
+                        "h14.chain-unrepresentable-edge: split task DMA "
+                        "destination offset is not aligned to channel stride");
+                columnStart = dmaDstOffset / elemStride;
+            } else {
+                const std::uint32_t l2ChannelStride = loadLE32(
+                    program.taskStream,
+                    h14RegisterOffset(program.taskStream, span.first,
+                                      span.second, 0x0538));
+                std::uint32_t l2DstBase = 0;
+                tryReadReg(span.first, span.second, 0x0534, l2DstBase);
+                if (!l2ChannelStride || l2DstBase % l2ChannelStride != 0)
+                    throw std::invalid_argument(
+                        "h14.chain-unrepresentable-edge: split task L2 "
+                        "destination base is not aligned to channel stride");
+                columnStart = l2DstBase / l2ChannelStride;
+            }
         }
+        if (columnStart > shapes[producer].columns - taskCout)
+            throw std::invalid_argument(
+                "h14.chain-unrepresentable-edge: split task output-channel "
+                "slice exceeds producer columns");
+        for (std::uint32_t c = 0; c != taskCout; ++c) {
+            if (covered[producer][columnStart + c])
+                throw std::invalid_argument(
+                    "h14.chain-unrepresentable-edge: split task output-channel "
+                    "slices overlap");
+            covered[producer][columnStart + c] = 1;
+        }
+        coveredCount[producer] += taskCout;
+        const std::uint32_t group = 1u << log2Group;
+        const std::size_t sliceOffset =
+            static_cast<std::size_t>(columnStart) * taskCin * 2;
+        const std::size_t sliceBytes =
+            static_cast<std::size_t>(taskCout) * taskCin * 2;
+        const MatvecShape taskShape{shapes[producer].rows, taskCin, taskCout};
+        const std::vector<std::uint8_t> taskPacked =
+            packUnbiasedMatvecWeights(taskShape,
+                                      rawWeights[producer] + sliceOffset,
+                                      sliceBytes, group);
+        const std::size_t expectedLaneWeight =
+            taskPacked.size() / matvecLaneCount;
         const std::uint32_t flags = loadLE32(program.taskStream,
             h14RegisterOffset(program.taskStream, span.first, span.second,
                               0xd04));
-        const bool lut = flags & 0x00020000u;
+        const bool lut = (flags & 0x00020000u) != 0;
+        if (lut && lutInputScaleBits != 0x3c00u) {
+            const std::size_t scaleWord = h14RegisterOffset(
+                program.taskStream, span.first, span.second, 0xd10);
+            if (loadLE32(program.taskStream, scaleWord) != 0x00003c00u)
+                throw std::invalid_argument(
+                    "h14.chain-unrepresentable-edge: LUT producer task is not "
+                    "the decoded fp16 1.0 output-scale form");
+            storeLE32(program.taskStream, scaleWord, lutInputScaleBits);
+            ++lutScalePatched;
+        }
         for (std::size_t lane = 0; lane != matvecLaneCount; ++lane) {
             std::size_t weight = loadLE32(program.taskStream,
                 h14RegisterOffset(program.taskStream, span.first, span.second,
@@ -2591,24 +3212,27 @@ Program encodeChainParity(ChainPattern pattern, MatvecShape first,
                 constants.insert(constants.end(), lutTable,
                                  lutTable + lutTableBytes);
             }
-            if (cursor + weight > packed[producer].size())
+            if (weight != expectedLaneWeight)
                 throw std::invalid_argument(
-                    "h14.chain-unrepresentable-edge: kernel-DMA lanes "
-                    "overrun the producer's packed weights");
+                    "h14.chain-unrepresentable-edge: kernel-DMA lane weight "
+                    "size does not match the task's packed weight slice");
+            const std::size_t laneOffset = lane * expectedLaneWeight;
             constants.insert(constants.end(),
-                             packed[producer].data() + cursor,
-                             packed[producer].data() + cursor + weight);
-            cursor += weight;
-            if (cursor == packed[producer].size() && !producer) {
-                producer = 1;
-                cursor = 0;
-            }
+                             taskPacked.data() + laneOffset,
+                             taskPacked.data() + laneOffset + weight);
         }
+        if (coveredCount[producer] == shapes[producer].columns)
+            ++producer;
     }
-    if (!producer || cursor != packed[1].size())
+    if (producer != 2 || coveredCount[0] != shapes[0].columns ||
+        coveredCount[1] != shapes[1].columns)
         throw std::invalid_argument(
             "h14.chain-unrepresentable-edge: kernel-DMA lanes do not consume "
             "the two producers' packed weights exactly");
+    if (lutInputScaleBits != 0x3c00u && lutScalePatched == 0)
+        throw std::invalid_argument(
+            "h14.chain-unrepresentable-edge: non-unit LUT input scale matched "
+            "no LUT-bearing task");
     program.constants = std::move(constants);
     program.inputs = {
         matvecTensor(5, source->first.rows, source->first.reduction)};

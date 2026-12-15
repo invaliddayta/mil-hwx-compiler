@@ -297,8 +297,10 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h14_strided_conv_weights.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_conv.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_relu_fusion.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_residual_activation_chains.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_matmul_epilogues.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_binary.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_chain_weight_packing_and_exp.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_layernorm_epsilon.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_chain_layernorm_matmul.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_reduce.py $(BUILD)/mil-hwxc
@@ -307,6 +309,7 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_generic_unary.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_scalar_constants.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_spatial_norm.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_generic_last_axis_norm.py $(BUILD)/mil-hwxc
 	python3 tests/test_exp_scaled_chain_case.py
 	python3 tests/test_h14_exp_chain_cli.py $(BUILD)/mil-hwxc
 	python3 research/mint_h14_attention_templates.py --check
