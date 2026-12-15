@@ -362,15 +362,16 @@ static std::vector<std::uint8_t> renumberSurfaceSlots(
 /// `surfaceNames` holds the MIL names of the inputs then the output. Apple's
 /// h17 objects lay their surfaces out in ascending name order (six naming
 /// probes, receipts/2026-10-03-h17-target) and number the task stream's
-/// slots to match, so H17 and H18 sort by name. The H14 residual encoder
-/// already numbers its BARs in this order; other H14 paths keep their
-/// original input-then-output container layout.
+/// slots to match, so H17 and H18 sort by name. The H14 attention and
+/// residual encoders already number their BARs in this order; other H14
+/// paths keep their original input-then-output container layout.
 static NSData *encodeHWX(const ane::h14::Program &program,
                          HWXObjectArchitecture architecture,
                          NSArray<NSString *> *surfaceNames, NSError **error,
                          BOOL residual = NO) {
     std::vector<std::uint8_t> taskStream = program.taskStream;
-    const BOOL namedSurfaces = architecture != HWXObjectArchitectureH14 || residual;
+    const BOOL attention = architecture == HWXObjectArchitectureH14 && program.inputs.size() == 3;
+    const BOOL namedSurfaces = architecture != HWXObjectArchitectureH14 || attention || residual;
     if (namedSurfaces &&
         surfaceNames.count != program.inputs.size() + 1) {
         if (error) *error = [NSError errorWithDomain:@"dev.maderix.H14"
@@ -393,7 +394,15 @@ static NSData *encodeHWX(const ane::h14::Program &program,
         ? [outputName stringByAppendingString:@"@output"] : outputName;
     [bindings addObject:objectBinding(program.output,
         HWXObjectBindingRoleOutput, outputSymbol, outputName)];
-    if (residual) {
+    if (attention) {
+        // BARs in the task stream were assigned when the package bindings
+        // were built. Lay out the HWX segments in that same order.
+        NSMutableArray *ordered = [bindings mutableCopy];
+        for (NSUInteger i = 0; i < program.inputs.size(); ++i)
+            ordered[program.inputs[i].index - 4] = bindings[i];
+        ordered[program.output.index - 4] = bindings.lastObject;
+        bindings = ordered;
+    } else if (residual) {
         // The residual stream already addresses BARs in symbol order.
         if (program.output.index == 4) [bindings exchangeObjectAtIndex:0 withObjectAtIndex:1];
     } else if (namedSurfaces) {
@@ -445,6 +454,7 @@ static NSData *encodeHWX(const ane::h14::Program &program,
         scratchByteLength:0 descriptorLayout:HWXProgramDescriptorLayoutLinear];
     info.unresolvedDescriptorWord = program.unresolvedDescriptorWord;
     info.h14ScratchDescriptorWord = program.scratchDescriptorWord;
+    info.scratchAllocationByteLength = program.scratchAllocationBytes;
     if (!program.kernelTable.empty())
         info.kernelTable = [NSData dataWithBytes:program.kernelTable.data()
                                           length:program.kernelTable.size()];
@@ -744,6 +754,59 @@ static BOOL boolean(ANEGraphArgument *argument, BOOL expected) {
         argument = argument.callArguments[0].value;
     return argument.kind == ANEGraphArgumentKindBoolean &&
         [argument.text isEqualToString:expected ? @"true" : @"false"];
+}
+
+struct AttentionPlan {
+    ane::h14::ElementwiseShape geometry;
+    std::uint16_t scale = 0x3c00;
+    std::array<std::uint32_t, 4> slots;
+};
+
+static BOOL attentionMatmul(ANEGraphOperation *op, BOOL transposeY) {
+    return [op.operationName isEqualToString:@"matmul"] && op.arguments.count == 4 &&
+        boolean(op.arguments[@"transpose_x"], NO) && boolean(op.arguments[@"transpose_y"], transposeY);
+}
+
+static BOOL attentionChainPlan(ANEGraphFunction *function, NSArray<ANEGraphOperation *> *ops,
+                               AttentionPlan *plan, NSArray<ANEGraphValue *> *__autoreleasing *inputs) {
+    if (function.inputs.count != 3 || (ops.count != 3 && ops.count != 4)) return NO;
+    ANEGraphOperation *qk = ops[0], *softmax = ops[ops.count - 2], *pv = ops.lastObject;
+    ANEGraphValue *q = qk.operands[@"x"].value, *k = qk.operands[@"y"].value;
+    ANEGraphValue *v = pv.operands[@"y"].value, *output = pv.results[0];
+    if (!attentionMatmul(qk, YES) || !attentionMatmul(pv, NO) || q == k || q == v || k == v ||
+        ![function.inputs containsObject:q] || ![function.inputs containsObject:k] ||
+        ![function.inputs containsObject:v]) return NO;
+    NSArray *shape = q.type.shape;
+    NSInteger shift;
+    if ((shape.count != 3 && shape.count != 4) || !normSurface(shape, &plan->geometry, &shift) ||
+        !tensor(q, shape) || !tensor(k, shape) || !tensor(v, shape) || !tensor(output, shape)) return NO;
+    NSMutableArray *scores = [shape mutableCopy];
+    scores[shape.count - 1] = shape[shape.count - 2];
+    ANEGraphValue *logits = qk.results[0];
+    if (!tensor(logits, scores)) return NO;
+    if (ops.count == 4) {
+        ANEGraphOperation *mul = ops[1];
+        ANEGraphValue *x = mul.operands[@"x"].value, *y = mul.operands[@"y"].value;
+        ANEGraphValue *scale = x == logits ? y : y == logits ? x : nil;
+        if (![mul.operationName isEqualToString:@"mul"] || mul.arguments.count != 2 ||
+            !constantValue(scale) || scale.producer.arguments.count ||
+            scale.type.kind != ANEValueTypeKindScalar || scale.type.elementType != ANEElementTypeFP16 ||
+            !fp16Scalar(scale.producer.attributes[@"val"], &plan->scale) ||
+            !tensor(mul.results[0], scores)) return NO;
+        logits = mul.results[0];
+    }
+    ANEGraphValue *axis = softmax.operands[@"axis"].value;
+    std::uint32_t mask;
+    if (![softmax.operationName isEqualToString:@"softmax"] || softmax.arguments.count != 2 ||
+        softmax.operands[@"x"].value != logits || axis.type.kind != ANEValueTypeKindScalar ||
+        !constantAxisMask(axis, shape.count, shift, &mask) || mask != 8 ||
+        !tensor(softmax.results[0], scores) || pv.operands[@"x"].value != softmax.results[0]) return NO;
+    NSArray *names = @[q.name, k.name, v.name, output.name];
+    NSArray *sorted = [names sortedArrayUsingSelector:@selector(compare:)];
+    for (NSUInteger i = 0; i < names.count; ++i)
+        plan->slots[i] = 4 + (std::uint32_t)[sorted indexOfObject:names[i]];
+    *inputs = @[q, k, v];
+    return YES;
 }
 
 /// Matches the softmax, layer_norm, and reduction programs whose whole H14
@@ -1651,7 +1714,14 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     const BOOL mintedLnChain = chainSchedule && !mintedChain &&
         chainLnMatvecSequence(sourceOperations, &chainLnEpsilonBits);
     const BOOL mintedAnyChain = mintedChain || mintedLnChain;
-    if (chainSchedule) {
+    AttentionPlan attentionPlan{};
+    NSArray<ANEGraphValue *> *attentionInputs = nil;
+    const BOOL attention = chainSchedule && attentionChainPlan(function, sourceOperations,
+                                                              &attentionPlan, &attentionInputs);
+    if (chainSchedule && function.inputs.count == 3 && !attention)
+        return reject(diagnostics, @"H14 three-input chains require QK^T, optional fp16 scale, last-axis softmax, and PV",
+                      lastOperation, @"h14.chain-outside-envelope");
+    if (chainSchedule && !attention) {
         if (!chain || function.inputs.count > 2 ||
             (mintedAnyChain && function.inputs.count != 1))
             return reject(diagnostics,
@@ -1733,37 +1803,46 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     std::vector<ane::h14::Program> chainPrograms;
     NSMutableArray<NSDictionary *> *chainOpRecords = [NSMutableArray array];
 
-    if (expChain || residual) {
-        ane::h14::Program program;
+    if (expChain || attention || residual) {
+        ane::h14::Program &program = mintedProgram;
         NSData *payload = nil;
         try {
-            program = residual ? ane::h14::encodeResidualActivation(residualUnary, residualShape,
-                hwx && [function.inputs[0].name compare:lastOperation.results[0].name] == NSOrderedAscending)
+            static constexpr std::array<std::uint32_t, 4> canonicalAttentionSlots{5, 6, 7, 4};
+            program = attention ? ane::h14::encodeAttentionParity(attentionPlan.geometry,
+                attentionPlan.scale, hwx ? attentionPlan.slots : canonicalAttentionSlots)
+                : residual ? ane::h14::encodeResidualActivation(residualUnary, residualShape,
+                    hwx && [function.inputs[0].name compare:lastOperation.results[0].name] == NSOrderedAscending)
                 : ane::h14::encodeExpScaledChainParity(expChainChannels);
-            if (hwx) {
-                payload = encodeHWX(program, target.architecture,
-                    @[function.inputs[0].name, lastOperation.results[0].name],
-                    error, residual);
-                if (!payload) return NO;
-            } else {
+            if (!hwx) {
                 std::vector<std::uint8_t> anec = ane::h14::encodeANEC(program);
                 payload = [NSData dataWithBytes:anec.data() length:anec.size()];
             }
         } catch (const std::exception &exception) {
             return reject(diagnostics,
                 [NSString stringWithUTF8String:exception.what()], lastOperation,
-                unsupported);
+                attention ? @"h14.chain-outside-envelope" : unsupported);
+        }
+        NSArray<ANEGraphValue *> *boundary = attention ? attentionInputs : function.inputs;
+        if (hwx) {
+            NSMutableArray *names = [NSMutableArray array];
+            for (ANEGraphValue *value in boundary) [names addObject:value.name];
+            [names addObject:lastOperation.results[0].name];
+            payload = encodeHWX(program, target.architecture, names, error, residual);
+            if (!payload) return NO;
         }
         tensors[lastOperation.results[0].name] = @{
             @"shape": lastOperation.results[0].type.shape,
             @"logicalBytes": @(logicalBytes(lastOperation.results[0])),
             @"role": @"output"};
+        NSMutableArray *inputBindings = [NSMutableArray array];
+        for (NSUInteger i = 0; i < boundary.count; ++i)
+            [inputBindings addObject:binding(boundary[i], program.inputs[i])];
         [programRecords addObject:@{
             @"file": [@"program-0." stringByAppendingString:format],
             @"bytes": @(payload.length), @"taskDescriptors": @(program.taskCount),
-            @"encoder": residual ? @"composed-chain" : @"apple-parity-expchain",
-            @"operation": residual ? @"chain" : @"exp_scaled_chain",
-            @"inputs": @[binding(function.inputs[0], program.inputs[0])],
+            @"encoder": attention ? @"apple-parity-attention" : residual ? @"composed-chain" : @"apple-parity-expchain",
+            @"operation": attention ? @"attention" : residual ? @"chain" : @"exp_scaled_chain",
+            @"inputs": inputBindings, @"scratchBytes": @(program.scratchAllocationBytes),
             @"constantInputs": @{},
             @"outputs": @[binding(lastOperation.results[0], program.output)],
             @"constantOffset": @(program.constantOffsetBytes),
@@ -1907,7 +1986,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     }
 
     for (ANEGraphOperation *operation in
-         expChain || mintedAnyChain || residual ? @[] : sourceOperations) {
+         expChain || attention || mintedAnyChain || residual ? @[] : sourceOperations) {
         NSString *name = operation.operationName;
         if (chainSchedule && operation == chainBiasAddOp) {
             [chainOpRecords addObject:@{
@@ -2164,13 +2243,13 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
             return reject(diagnostics,
                 @"H14 first operation bindings differ from the function inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
-        if (mintedAnyChain || residual) {
+        if (mintedAnyChain || attention || residual) {
             NSUInteger count = [firstRecord[@"taskDescriptors"] unsignedIntegerValue];
             taskRecords = [NSMutableArray arrayWithCapacity:count];
             for (NSUInteger index = 0; index < count; ++index)
                 [taskRecords addObject:@{@"index": @(index),
-                    @"operation": sourceOperations[residual ? index : 0].operationName}];
-            scratch = @{@"bytes": @0, @"regions": @{}};
+                    @"operation": attention ? @"attention" : sourceOperations[residual ? index : 0].operationName}];
+            scratch = @{@"bytes": @(attention ? mintedProgram.scratchAllocationBytes : 0), @"regions": @{}};
         } else {
             NSMutableArray<NSString *> *fusedConsumers = [NSMutableArray array];
             ane::h14::Program combined;

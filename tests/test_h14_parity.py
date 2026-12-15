@@ -656,12 +656,9 @@ def check_chain_package(root):
         else:
             assert_constants(constants, oracle)
 
-    # Chain refusals: bias folds are five operations, and attention brings
-    # three boundary inputs past the two-surface envelope.
+    # Chain refusals: bias folds are five operations.
     for name, code in (
         ("chain_ffn_d256_s64_biasbcast", "h14.chain-unrepresentable-edge"),
-        ("chain_attn_s64_dh64", "h14.chain-outside-envelope"),
-        ("chain_attn_s128_dh64_noscale", "h14.chain-outside-envelope"),
     ):
         oracle = json.loads((ROOT / "research/oracles/h14" /
                              f"{name}.json").read_text())

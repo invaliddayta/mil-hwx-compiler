@@ -144,6 +144,15 @@ struct OracleLnMatvecChainTemplate {
     std::uint32_t scratchDescriptorWord;
 };
 
+struct AttentionTemplate {
+    ElementwiseShape geometry; // heads, sequence length, head dimension
+    const std::uint32_t *text;
+    std::size_t textWords;
+    std::array<std::size_t, 4> surfaceWords;
+    std::uint32_t recordCount, unresolvedWord, scratchBytes;
+};
+
+#include "H14AttentionTemplates.inc"
 #include "H14ElementwiseTemplates.inc"
 #include "H17ElementwiseTemplates.inc"
 #include "H18ElementwiseTemplates.inc"
@@ -847,10 +856,7 @@ std::uint32_t tileCount(std::uint64_t bytes, const char *what) {
     return static_cast<std::uint32_t>(tiles);
 }
 
-void validateTensor(const TensorLayout &tensor, std::uint32_t expectedIndex,
-                    const char *kind) {
-    if (tensor.index != expectedIndex)
-        throw std::invalid_argument("unsupported ANEC channel index");
+void validateTensor(const TensorLayout &tensor, const char *kind) {
     const auto &nchw = tensor.nchw;
     if (!nchw[0] || !nchw[1] || !nchw[2] || !nchw[3] || !nchw[4] || !nchw[5])
         throw std::invalid_argument("tensor layout has a zero dimension or stride");
@@ -1502,6 +1508,37 @@ Program encodeMatvecParity(Generation generation, MatvecShape shape,
             alignTile(std::max(program.output.allocationBytes, staging));
     }
     return program;
+}
+
+Program encodeAttentionParity(ElementwiseShape geometry, std::uint16_t scaleBits,
+                             const std::array<std::uint32_t, 4> &slots) {
+    if (!isPositiveFiniteFp16(scaleBits))
+        throw std::invalid_argument("H14 attention needs a positive finite fp16 scale");
+    auto sorted = slots;
+    std::sort(sorted.begin(), sorted.end());
+    if (sorted != std::array<std::uint32_t, 4>{4, 5, 6, 7})
+        throw std::invalid_argument("H14 attention needs four distinct surface BARs");
+    for (const auto &entry : kAttentionTasks) {
+        if (!sameShape(entry.geometry, geometry)) continue;
+        Program program = streamProgram(entry.text, entry.textWords, 9,
+                                        entry.recordCount, entry.unresolvedWord);
+        auto &text = program.taskStream;
+        const auto score = h14TaskSpan(text, 2);
+        storeLE32(text, h14RegisterOffset(text, score.first, score.second, 0xd10), scaleBits);
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto offset = entry.surfaceWords[i] * 4;
+            const auto header = loadLE32(text, offset);
+            storeLE32(text, offset, (header & ~(63u << 23)) | (slots[i] << 23));
+        }
+        program.constants = normConstants(NormConstants::Exponential, 128);
+        program.scratchDescriptorWord = entry.scratchBytes;
+        program.scratchAllocationBytes = static_cast<std::uint32_t>(alignTile(entry.scratchBytes));
+        for (std::size_t i = 0; i < 3; ++i)
+            program.inputs.push_back(elementwiseTensor(slots[i], geometry));
+        program.output = elementwiseTensor(slots[3], geometry);
+        return program;
+    }
+    throw std::invalid_argument("H14 attention geometry is outside the decoded envelope");
 }
 
 bool supportsResidualActivation(UnaryOperation op, ElementwiseShape s) {
@@ -2553,14 +2590,8 @@ std::vector<std::uint8_t> encodeANEC(const Program &program) {
     if (program.constantOffsetBytes < program.taskStream.size() ||
         program.constantOffsetBytes % 0x40)
         throw std::invalid_argument("H14 ANEC constant offset is invalid");
-    if (program.inputs.empty() || program.inputs.size() > 2)
-        throw std::invalid_argument("H14 ANEC requires one or two input tensors");
-
-    validateTensor(program.output, 4,
-                   "output allocation does not cover its physical span");
-    for (std::size_t index = 0; index != program.inputs.size(); ++index)
-        validateTensor(program.inputs[index], static_cast<std::uint32_t>(5 + index),
-                       "input allocation does not cover its physical span");
+    if (program.inputs.empty() || program.inputs.size() > 3)
+        throw std::invalid_argument("H14 ANEC requires one to three input tensors");
 
     const auto constantsSize = static_cast<std::uint64_t>(program.constants.size());
     const auto contentSize = checkedAdd(program.constantOffsetBytes, constantsSize,
@@ -2570,19 +2601,20 @@ std::vector<std::uint8_t> encodeANEC(const Program &program) {
 
     std::array<std::uint32_t, channelCount> tiles{};
     tiles[0] = tileCount(contentSize, "ANEC content tile count overflows");
-    tiles[4] = tileCount(program.output.allocationBytes,
-                         "output tile count overflows");
-    for (std::size_t index = 0; index != program.inputs.size(); ++index)
-        tiles[5 + index] = tileCount(program.inputs[index].allocationBytes,
-                                     "input tile count overflows");
-
+    if (program.scratchAllocationBytes)
+        tiles[3] = tileCount(program.scratchAllocationBytes, "scratch tile count overflows");
     std::array<std::uint64_t, channelCount * tensorFields> layouts{};
-    std::copy(program.output.nchw.begin(), program.output.nchw.end(),
-              layouts.begin() + 4 * tensorFields);
-    for (std::size_t index = 0; index != program.inputs.size(); ++index)
-        std::copy(program.inputs[index].nchw.begin(),
-                  program.inputs[index].nchw.end(),
-                  layouts.begin() + (5 + index) * tensorFields);
+    auto surface = [&](const TensorLayout &tensor, std::uint32_t canonicalIndex) {
+        const auto slot = tensor.index;
+        if (slot != canonicalIndex || tiles[slot])
+            throw std::invalid_argument("invalid or duplicate ANEC surface BAR");
+        validateTensor(tensor, "allocation does not cover surface");
+        tiles[slot] = tileCount(tensor.allocationBytes, "surface tile count overflows");
+        std::copy(tensor.nchw.begin(), tensor.nchw.end(), layouts.begin() + slot * tensorFields);
+    };
+    surface(program.output, 4);
+    for (std::size_t index = 0; index < program.inputs.size(); ++index)
+        surface(program.inputs[index], static_cast<std::uint32_t>(5 + index));
 
     std::vector<std::uint8_t> anec;
     anec.reserve(headerBytes + static_cast<std::size_t>(contentSize));
