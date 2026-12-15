@@ -60,6 +60,18 @@ Each rung adds something the rung below cannot supply:
 
 This repository is at rung 3 for H13 and H14, and for the H17 and H18 elementwise targets described below. Rungs 4 and 5 are reached for H16G on an M4 and recorded in the [verification guide](../../docs/VERIFICATION.md). **Evidence: high as a status statement.**
 
+## H14 attention chains
+
+`--target H14 --schedule chain` emits scaled or unscaled QKᵀ → last-axis softmax → PV as one nine-task program. Inputs must be three fp16 tensors of the same `[H,S,D]` or `[1,H,S,D]` shape. The decoded geometries are:
+
+| H | S | D |
+|---|---|---|
+| 1 | 64, 128, 256, 512 | 64 or 96 |
+| 1 | 128 | 128 |
+| 4, 8, 12 | 128 | 64 |
+
+Task 2 (zero-based) carries the positive finite fp16 scale in `0xd10`; omitting the multiply sets it to `0x3c00`. The 128-byte softmax exponential table does not change. Scratch uses BAR 3. In HWX output, the four boundary surfaces take BARs 4–7 in MIL name order (`k,m4,q,v` in the chain probes, `k,q,v,y` in the envelope probes); in ANEC output, they are assigned by role (`output = BAR 4`, `Q = BAR 5`, `K = BAR 6`, `V = BAR 7`) rather than MIL parameter order, so consumers should use the name-to-index bindings in the emitted manifest. The [attention parity test](../../tests/test_h14_chain_attention.py) checks complete reconstructed ANEC images and all recorded HWX task bytes, constants and descriptors. Whole HWX hashes are not the contract: the writer supplies its own container metadata.
+
 ## H17 and H18 targets
 
 Apple's compiler on one M1 Ultra host (macOS 26.6.2) emits `h15`, `h16`, `h17` and `h18` objects with Mach-O CPU subtypes 6, 7, 9 and 10; `h19` fails. All four keep the H14 task framing: an aligned stream behind a 16-byte zero prefix, made of packed register records. H15 keeps the 8-word header; H16, H17 and H18 carry 9 header words and move every block except `common` above 0x4000. `research/oracles/h15` through `h18` hold 316 decoded records each (259 accepted, 57 rejected, the same split as the H14 campaign for the same MIL). **Evidence: high for the decoded records; medium for the block names, which follow the [reference parser](https://github.com/freedomtan/coreml_to_ane_hwx/blob/ce54664e787976b646c450ceabed1731b506a4cd/hwx_dump/ane_hwx_regs.h).**
