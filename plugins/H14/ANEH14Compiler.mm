@@ -362,13 +362,15 @@ static std::vector<std::uint8_t> renumberSurfaceSlots(
 /// `surfaceNames` holds the MIL names of the inputs then the output. Apple's
 /// h17 objects lay their surfaces out in ascending name order (six naming
 /// probes, receipts/2026-10-03-h17-target) and number the task stream's
-/// slots to match, so H17 and H18 sort by name. H14 keeps input-then-output
-/// order.
+/// slots to match, so H17 and H18 sort by name. The H14 residual encoder
+/// already numbers its BARs in this order; other H14 paths keep their
+/// original input-then-output container layout.
 static NSData *encodeHWX(const ane::h14::Program &program,
                          HWXObjectArchitecture architecture,
-                         NSArray<NSString *> *surfaceNames, NSError **error) {
+                         NSArray<NSString *> *surfaceNames, NSError **error,
+                         BOOL residual = NO) {
     std::vector<std::uint8_t> taskStream = program.taskStream;
-    const BOOL namedSurfaces = architecture != HWXObjectArchitectureH14;
+    const BOOL namedSurfaces = architecture != HWXObjectArchitectureH14 || residual;
     if (namedSurfaces &&
         surfaceNames.count != program.inputs.size() + 1) {
         if (error) *error = [NSError errorWithDomain:@"dev.maderix.H14"
@@ -391,7 +393,10 @@ static NSData *encodeHWX(const ane::h14::Program &program,
         ? [outputName stringByAppendingString:@"@output"] : outputName;
     [bindings addObject:objectBinding(program.output,
         HWXObjectBindingRoleOutput, outputSymbol, outputName)];
-    if (namedSurfaces) {
+    if (residual) {
+        // The residual stream already addresses BARs in symbol order.
+        if (program.output.index == 4) [bindings exchangeObjectAtIndex:0 withObjectAtIndex:1];
+    } else if (namedSurfaces) {
         // The current compiler stamps bit 0 of the stream's leading word on
         // h17/h18 single-task objects; the decoded templates carry zero.
         if (taskStream.size() >= sizeof(std::uint32_t)) {
@@ -489,6 +494,33 @@ static BOOL expScaledChainPlan(ANEGraphFunction *function,
         !ane::h14::supportsExpScaledChainParity(shape.channels))
         return NO;
     *channels = shape.channels;
+    return YES;
+}
+
+static BOOL residualActivationPlan(ANEGraphFunction *function,
+                                   NSArray<ANEGraphOperation *> *ops,
+                                   ane::h14::UnaryOperation *op,
+                                   ane::h14::ElementwiseShape *shape,
+                                   BOOL *validShape) {
+    if (ops.count != 2 || function.inputs.count != 1) return NO;
+    ANEGraphValue *input = function.inputs[0], *activated = ops[0].results[0];
+    if (input.type.kind != ANEValueTypeKindTensor ||
+        input.type.elementType != ANEElementTypeFP16 ||
+        !tensor(activated, input.type.shape) ||
+        !tensor(ops[1].results[0], input.type.shape) ||
+        !unaryEncoding(ops[0].operationName, op) ||
+        (*op != ane::h14::UnaryOperation::Relu &&
+         *op != ane::h14::UnaryOperation::Gelu &&
+         *op != ane::h14::UnaryOperation::Silu) ||
+        ops[0].operands[@"x"].value != input) return NO;
+    const BOOL gelu = *op == ane::h14::UnaryOperation::Gelu;
+    if (ops[0].arguments.count != (gelu ? 2u : 1u) ||
+        (gelu && ![stringArgument(ops[0].arguments[@"mode"]) isEqualToString:@"EXACT"])) return NO;
+    ANEGraphValue *x = ops[1].operands[@"x"].value, *y = ops[1].operands[@"y"].value;
+    if (![ops[1].operationName isEqualToString:@"add"] || ops[1].arguments.count != 2 ||
+        !((x == input && y == activated) || (x == activated && y == input)))
+        return NO;
+    *validShape = elementwiseShape(input, shape);
     return YES;
 }
 
@@ -1602,6 +1634,17 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     ane::h14::ChainPattern chainPattern{};
     ane::h14::UnaryOperation chainUnary{};
     std::uint16_t chainLnEpsilonBits = 0x00a8u;
+    ane::h14::ElementwiseShape residualShape{};
+    ane::h14::UnaryOperation residualUnary{};
+    BOOL residualShapeValid = NO;
+    const BOOL residual = chainSchedule && h14 &&
+        residualActivationPlan(function, sourceOperations, &residualUnary,
+                               &residualShape, &residualShapeValid);
+    if (residual && (!residualShapeValid ||
+                     !ane::h14::supportsResidualActivation(residualUnary, residualShape)))
+        return reject(diagnostics,
+            @"h14.chain-outside-envelope: H14 residual activation shape is outside the single-tile envelope",
+            sourceOperations[0], @"h14.chain-outside-envelope");
     ane::h14::Program mintedProgram;
     const BOOL mintedChain = chainSchedule &&
         chainMatvecSequence(sourceOperations, &chainPattern, &chainUnary);
@@ -1617,7 +1660,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         ANEGraphOperation *first = sourceOperations[0];
         BOOL firstMatvec = [first.operationName isEqualToString:@"matmul"] ||
                            [first.operationName isEqualToString:@"linear"];
-        if (!mintedAnyChain) {
+        if (!mintedAnyChain && !residual) {
             if (sourceOperations.count == 2) {
                 ane::h14::UnaryOperation epilogueUnary;
                 uint16_t epilogueScale;
@@ -1690,15 +1733,17 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     std::vector<ane::h14::Program> chainPrograms;
     NSMutableArray<NSDictionary *> *chainOpRecords = [NSMutableArray array];
 
-    if (expChain) {
+    if (expChain || residual) {
         ane::h14::Program program;
         NSData *payload = nil;
         try {
-            program = ane::h14::encodeExpScaledChainParity(expChainChannels);
+            program = residual ? ane::h14::encodeResidualActivation(residualUnary, residualShape,
+                hwx && [function.inputs[0].name compare:lastOperation.results[0].name] == NSOrderedAscending)
+                : ane::h14::encodeExpScaledChainParity(expChainChannels);
             if (hwx) {
                 payload = encodeHWX(program, target.architecture,
                     @[function.inputs[0].name, lastOperation.results[0].name],
-                    error);
+                    error, residual);
                 if (!payload) return NO;
             } else {
                 std::vector<std::uint8_t> anec = ane::h14::encodeANEC(program);
@@ -1716,7 +1761,8 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
         [programRecords addObject:@{
             @"file": [@"program-0." stringByAppendingString:format],
             @"bytes": @(payload.length), @"taskDescriptors": @(program.taskCount),
-            @"encoder": @"apple-parity-expchain", @"operation": @"exp_scaled_chain",
+            @"encoder": residual ? @"composed-chain" : @"apple-parity-expchain",
+            @"operation": residual ? @"chain" : @"exp_scaled_chain",
             @"inputs": @[binding(function.inputs[0], program.inputs[0])],
             @"constantInputs": @{},
             @"outputs": @[binding(lastOperation.results[0], program.output)],
@@ -1754,12 +1800,17 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
                         sourceOperations[1], @"h14.chain-unrepresentable-edge");
                 table = lut.data();
             }
+            const std::uint16_t lutInputScaleBits =
+                (chainPattern == ane::h14::ChainPattern::MatvecLutMatvec &&
+                 chainUnary == ane::h14::UnaryOperation::Exponential)
+                    ? 0x3dc5u
+                    : 0x3c00u;
             mintedProgram = ane::h14::encodeChainParity(chainPattern,
                 firstShape, secondShape, table,
                 static_cast<const std::uint8_t *>(firstWeights.bytes),
                 firstWeights.length,
                 static_cast<const std::uint8_t *>(secondWeights.bytes),
-                secondWeights.length);
+                secondWeights.length, lutInputScaleBits);
             if (hwx) {
                 payload = encodeHWX(mintedProgram, target.architecture, @[],
                                     error);
@@ -1856,7 +1907,7 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
     }
 
     for (ANEGraphOperation *operation in
-         expChain || mintedAnyChain ? @[] : sourceOperations) {
+         expChain || mintedAnyChain || residual ? @[] : sourceOperations) {
         NSString *name = operation.operationName;
         if (chainSchedule && operation == chainBiasAddOp) {
             [chainOpRecords addObject:@{
@@ -2113,15 +2164,12 @@ static BOOL compileH18G(ANEGraphOperation *op, NSArray<ANEGraphOperation *> *ope
             return reject(diagnostics,
                 @"H14 first operation bindings differ from the function inputs",
                 sourceOperations[0], @"h14.chain-outside-envelope");
-        if (mintedAnyChain) {
-            taskRecords = [NSMutableArray
-                arrayWithCapacity:mintedProgram.taskCount];
-            NSString *producerOperation =
-                sourceOperations[0].operationName;
-            for (NSUInteger index = 0; index < mintedProgram.taskCount;
-                 ++index)
+        if (mintedAnyChain || residual) {
+            NSUInteger count = [firstRecord[@"taskDescriptors"] unsignedIntegerValue];
+            taskRecords = [NSMutableArray arrayWithCapacity:count];
+            for (NSUInteger index = 0; index < count; ++index)
                 [taskRecords addObject:@{@"index": @(index),
-                    @"operation": producerOperation}];
+                    @"operation": sourceOperations[residual ? index : 0].operationName}];
             scratch = @{@"bytes": @0, @"regions": @{}};
         } else {
             NSMutableArray<NSString *> *fusedConsumers = [NSMutableArray array];
