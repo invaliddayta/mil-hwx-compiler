@@ -255,7 +255,7 @@ def main():
             ("spatial_over_cap", binary_mil("add", (1, 192, 100, 1))),
             ("spatial_misaligned", binary_mil("add", (1, 19, 3, 1))),
             ("broadcast", binary_mil("add", (1, 192, 1, 1), (1, 1, 1, 1))),
-            ("scalar", scalar_add_mil((1, 192, 1, 1))),
+            ("scalar", scalar_add_mil((1, 20, 1, 1))),
             ("real_div", binary_mil("real_div", (1, 192, 1, 1))),
         )
         for label, mil in refusals:
