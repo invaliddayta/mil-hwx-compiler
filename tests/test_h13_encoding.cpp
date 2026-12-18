@@ -575,6 +575,111 @@ void checkEncoderSelectEnvelope() {
     assert(!supportsBooleanOp({H13BooleanKind::Select, false, 8, 128, 128}));
 }
 
+void checkPackerBoundsAndNullValidation() {
+    using ane::h13::BatchedMatmulShape;
+    using ane::h13::ConvShape;
+    using ane::h13::LinearBiasMode;
+    using ane::h13::encodeLinearParity;
+    using ane::h13::packBatchedWeights;
+    using ane::h13::packConvWeights;
+
+    // 1. Slotted depthwise conv (k1x9, bias) is decoded strictly for 1024
+    // channels where 16 * (slot % 64) + slot / 64 is a bijection on [0, 1024).
+    // Smaller multiples of 64 (e.g. 64) previously read past bias/weights
+    // (column reaches 1008), and larger multiples (e.g. 2048) collided channels.
+    {
+        std::vector<std::uint8_t> w64(64 * 9 * 2, 0x11);
+        std::vector<std::uint8_t> b64(64 * 2, 0x22);
+        rejects([&] {
+            packConvWeights({1, 9, 1, 64, true, {64, 1, 16}, {64, 1, 16}},
+                            w64.data(), w64.size(), b64.data(), b64.size());
+        });
+        std::vector<std::uint8_t> w2048(2048 * 9 * 2, 0x11);
+        std::vector<std::uint8_t> b2048(2048 * 2, 0x22);
+        rejects([&] {
+            packConvWeights({1, 9, 1, 2048, true, {2048, 1, 16}, {2048, 1, 16}},
+                            w2048.data(), w2048.size(), b2048.data(),
+                            b2048.size());
+        });
+        // Valid 1024-channel slotted depthwise still packs and preserves every
+        // channel's bias at its decoded slot position.
+        std::vector<std::uint8_t> w1024(1024 * 9 * 2, 0);
+        std::vector<std::uint8_t> b1024(1024 * 2, 0);
+        for (std::uint32_t c = 0; c != 1024; ++c) {
+            const auto tag = static_cast<std::uint16_t>(0x4000u + c);
+            b1024[2 * c] = static_cast<std::uint8_t>(tag);
+            b1024[2 * c + 1] = static_cast<std::uint8_t>(tag >> 8);
+        }
+        const auto packed = packConvWeights(
+            {1, 9, 1, 1024, true, {1024, 1, 375}, {1024, 1, 375}},
+            w1024.data(), w1024.size(), b1024.data(), b1024.size());
+        assert(packed.size() == 1024 * 22 * 2);
+        for (std::uint32_t slot = 0; slot != 1024; ++slot) {
+            const std::uint32_t col = 16 * (slot % 64) + slot / 64;
+            const auto want = static_cast<std::uint16_t>(0x4000u + col);
+            assert(le16(packed, static_cast<std::size_t>(slot) * 22 * 2) ==
+                   want);
+            assert(le16(packed, static_cast<std::size_t>(slot) * 22 * 2 + 2) ==
+                   want);
+        }
+    }
+
+    // 2. Depthwise conv with >16 channels not divisible by 16 previously
+    // truncated slots = outputs / 16 and wrote past the packed buffer.
+    {
+        std::vector<std::uint8_t> w24(24 * 9 * 2, 0x33);
+        rejects([&] {
+            packConvWeights({3, 3, 1, 24, false, {24, 8, 8}, {24, 8, 8}},
+                            w24.data(), w24.size(), nullptr, 0);
+        });
+    }
+
+    // 3. Dense/strided/grouped conv channel counts that violate 16-lane
+    // packing (non-multiples of 16, zero channels, or grouped counts not
+    // divisible by lanes * 16) must throw rather than underflow laneChunks,
+    // dereference an empty max_element, or drop channels.
+    {
+        std::vector<std::uint8_t> w8(8 * 16 * 2, 0x44);
+        rejects([&] {
+            packConvWeights({1, 1, 1, 1, false, {16, 8, 8}, {8, 8, 8}},
+                            w8.data(), w8.size(), nullptr, 0);
+        });
+        std::vector<std::uint8_t> dummy(2, 0);
+        rejects([&] {
+            packConvWeights({1, 1, 2, 1, false, {16, 8, 8}, {0, 4, 4}},
+                            dummy.data(), 0, nullptr, 0);
+        });
+        std::vector<std::uint8_t> w144(144 * 32 * 2, 0x55);
+        rejects([&] {
+            packConvWeights({1, 1, 1, 2, false, {64, 16, 16}, {144, 16, 16}},
+                            w144.data(), w144.size(), nullptr, 0);
+        });
+    }
+
+    // 4. Null weight pointers must be rejected before dereferencing.
+    {
+        std::vector<std::uint8_t> bias128(128 * 2, 0);
+        rejects([&] {
+            encodeLinearParity(375, 1024, 128, LinearBiasMode::Uniform,
+                               nullptr, static_cast<std::size_t>(128) * 1024 * 2,
+                               nullptr, 0, 0);
+        });
+        rejects([&] {
+            encodeLinearParity(375, 1024, 128, LinearBiasMode::Block,
+                               nullptr, static_cast<std::size_t>(128) * 1024 * 2,
+                               bias128.data(), bias128.size(), 0);
+        });
+        rejects([&] {
+            packBatchedWeights(BatchedMatmulShape{8, 375, 1024, 128, false, true, false},
+                               nullptr, static_cast<std::size_t>(8) * 128 * 1024 * 2);
+        });
+        rejects([&] {
+            packBatchedWeights(BatchedMatmulShape{2, 375, 375, 128, false, false, false},
+                               nullptr, static_cast<std::size_t>(2) * 375 * 128 * 2);
+        });
+    }
+}
+
 
 
 } // namespace
@@ -592,5 +697,6 @@ int main() {
     checkEncoderNormEnvelope();
     checkEncoderConvEnvelope();
     checkEncoderSelectEnvelope();
+    checkPackerBoundsAndNullValidation();
     std::cout << "H13_ENCODING_OK\n";
 }

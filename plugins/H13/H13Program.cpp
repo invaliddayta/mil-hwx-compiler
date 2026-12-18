@@ -1448,7 +1448,7 @@ Program encodeLinearParity(std::uint32_t rows, std::uint32_t reduction,
         throw std::invalid_argument(
             "H13 rank-3 linear geometry is outside the decoded parity "
             "envelope");
-    if (weightBytes != static_cast<std::size_t>(columns) * reduction * 2)
+    if (!weights || weightBytes != static_cast<std::size_t>(columns) * reduction * 2)
         throw std::invalid_argument(
             "H13 linear requires columns * reduction fp16 weights");
     Program program;
@@ -1723,7 +1723,7 @@ std::vector<std::uint8_t> packBatchedWeights(BatchedMatmulShape shape,
     if (!source || source->storage != BatchedWeight::Packed)
         throw std::invalid_argument(
             "H13 batched packing needs a decoded packed template");
-    if (weightBytes != static_cast<std::size_t>(source->batch) *
+    if (!weights || weightBytes != static_cast<std::size_t>(source->batch) *
             source->packRows * source->packCols * 2)
         throw std::invalid_argument(
             "H13 batched weight must be the dense B-plane blob");
@@ -2377,14 +2377,15 @@ TensorLayout convTensor(std::uint32_t index, ElementwiseShape shape) {
 /// interleave 16 wide -- and known-weight probes pin the cap's boundary
 /// between 8 and 9 pixels.
 std::vector<std::uint32_t> laneChunks(std::uint32_t outputs, std::uint32_t cap) {
+    if (outputs == 0 || outputs % 16 != 0)
+        throw std::invalid_argument(
+            "H13 convolution dense packing requires a non-zero multiple of 16 "
+            "output channels");
     std::vector<std::uint32_t> chunks;
     std::uint32_t remaining = outputs;
     while (remaining) {
-        std::uint32_t lanes = 1;
-        if (remaining >= 16) {
-            lanes = cap;
-            while (lanes > remaining / 16) lanes /= 2;
-        }
+        std::uint32_t lanes = cap;
+        while (lanes > remaining / 16) lanes /= 2;
         chunks.push_back(lanes);
         remaining -= 16 * lanes;
     }
@@ -2504,6 +2505,10 @@ std::vector<std::uint8_t> packConvDepthwise(std::uint32_t taps,
                                             std::uint32_t outputs,
                                             const std::uint8_t *weights,
                                             const std::uint8_t *bias) {
+    if (outputs == 0 || (outputs > 16 && outputs % 16 != 0))
+        throw std::invalid_argument(
+            "H13 depthwise section requires 1..16 channels or a multiple of "
+            "16 channels");
     const std::uint32_t lanes = std::min<std::uint32_t>(16, outputs);
     const std::uint32_t slots = outputs / lanes;
     const std::uint64_t rows = taps + (bias ? 1 : 0);
@@ -2647,10 +2652,10 @@ std::vector<std::uint8_t> packConvDepthwiseSlots(std::uint32_t taps,
         throw std::invalid_argument(
             "H13 slotted depthwise section is decoded only for the 9-tap "
             "kernel");
-    const std::uint32_t slots = outputs / lanes;
-    if (slots * lanes != outputs)
+    if (outputs != 1024)
         throw std::invalid_argument(
-            "H13 slotted depthwise section packs 64-lane channel groups");
+            "H13 slotted depthwise section is decoded only for 1024 channels");
+    const std::uint32_t slots = outputs / lanes;
     std::vector<std::uint8_t> packed(slots * lanes * slotHalves * 2);
     auto *halfs = reinterpret_cast<std::uint16_t *>(packed.data());
     for (std::uint32_t slot = 0; slot < slots * lanes; ++slot) {
@@ -2731,6 +2736,9 @@ std::vector<std::uint8_t> packConvWeights(ConvShape shape,
                                           const std::uint8_t *bias,
                                           std::size_t biasBytes) {
     const std::uint32_t taps = shape.kernel * shape.kernelWidth;
+    if (!taps || !shape.input.channels || !shape.output.channels)
+        throw std::invalid_argument(
+            "H13 convolution requires non-zero kernel and channel dimensions");
     if (!shape.groups || shape.input.channels % shape.groups ||
         shape.output.channels % shape.groups)
         throw std::invalid_argument(
@@ -2770,6 +2778,10 @@ std::vector<std::uint8_t> packConvWeights(ConvShape shape,
     if (shape.groups > 1) {
         const std::uint32_t lanes =
             std::max<std::uint32_t>(1, shape.output.channels / 64);
+        if (shape.output.channels % (lanes * 16) != 0)
+            throw std::invalid_argument(
+                "H13 grouped convolution packing requires output channels to "
+                "be a multiple of lanes * 16");
         return packConvDense(reduction,
                              std::vector<std::uint32_t>(
                                  shape.output.channels / lanes / 16, lanes),
