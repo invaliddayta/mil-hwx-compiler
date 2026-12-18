@@ -312,6 +312,7 @@ test-h14-parity: $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_broadcast_elementwise.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_spatial_elementwise.py $(BUILD)/mil-hwxc
 	python3 tests/test_h14_generic_last_axis_norm.py $(BUILD)/mil-hwxc
+	python3 tests/test_h14_generic_norm.py $(BUILD)/mil-hwxc
 	python3 tests/test_exp_scaled_chain_case.py
 	python3 tests/test_h14_exp_chain_cli.py $(BUILD)/mil-hwxc
 	python3 research/mint_h14_attention_templates.py --check
