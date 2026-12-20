@@ -157,6 +157,10 @@ def decode_task(data: bytes, target: str) -> dict[str, Any]:
     header_count = HEADER_WORDS[target]
     if len(words) < header_count:
         raise ValueError(f"{target.upper()} task descriptor header is truncated")
+    total_header_words = header_count + _extra_header_words(words, header_count)
+    if len(words) < total_header_words:
+        raise ValueError(
+            f"{target.upper()} task descriptor extra header word is truncated")
     records = _h13_records(words) if target == "h13" else _packed_records(words, target)
     blocks: dict[str, dict[str, Any]] = {}
     unknown = 0
@@ -215,7 +219,8 @@ def split_h13_tasks(
                     f"H13 tasks consume 0x{offset + task_bytes:x} bytes but "
                     f"__TEXT/__text is 0x{len(section):x} bytes")
             continue
-        if next_offset < offset + task_bytes or next_offset > len(section):
+        if (next_offset % 4 != 0 or next_offset < offset + task_bytes
+                or next_offset > len(section)):
             raise ValueError(
                 f"H13 task[{task_index}] has invalid next pointer 0x{next_offset:x}")
         if any(section[offset + task_bytes:next_offset]):

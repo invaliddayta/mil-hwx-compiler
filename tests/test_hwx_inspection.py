@@ -11,6 +11,13 @@ from pathlib import Path
 from timeouts import scaled_timeout
 
 INSPECTOR = Path(__file__).resolve().parents[1] / "research" / "inspect_hwx.py"
+RESEARCH_DIR = INSPECTOR.parent
+if str(RESEARCH_DIR) not in sys.path:
+    sys.path.insert(0, str(RESEARCH_DIR))
+
+import h13_td  # noqa: E402
+import inspect_hwx  # noqa: E402
+
 MAGIC = 0xBEEFFACE
 H14_BLOCKS = (
     ("common", 0x0000, 19),
@@ -199,5 +206,108 @@ with tempfile.TemporaryDirectory(prefix="mil-hwx-inspection-") as directory:
     oversized_path.write_bytes(h13_multi_task_hwx(batch=8, total=8 * 128))
     result = inspect(oversized_path, success=False)
     assert "invalid layout" in result.stderr, result.stderr
+
+    # 1. decode_task must reject a missing extra header word when low bits are 0b11.
+    for target, header_words, last_word in (
+        ("h13", 10, 0x23),
+        ("h14", 8, 0x50003),
+    ):
+        truncated_extra = [0] * header_words
+        truncated_extra[-1] = last_word
+        raw = struct.pack(f"<{header_words}I", *truncated_extra)
+        try:
+            h13_td.decode_task(raw, target)
+        except ValueError as err:
+            assert "header" in str(err).lower(), err
+        else:
+            raise AssertionError(
+                f"decode_task({target!r}) accepted truncated extra header word")
+
+    # 2. split_h13_tasks must reject unaligned next_offset even with zero padding.
+    unaligned_first = h13_task(0x36, 12)
+    unaligned_second = h13_task(0)
+    unaligned_section = (
+        unaligned_first + bytes(0x36 - len(unaligned_first)) + unaligned_second
+    )
+    try:
+        h13_td.split_h13_tasks(unaligned_section, 12, 2)
+    except ValueError as err:
+        assert "next pointer" in str(err), err
+    else:
+        raise AssertionError("split_h13_tasks accepted unaligned next_offset")
+
+    # 3. inspect_segment must not skip bounds checks on __TEXT/__text when
+    # segment_file_size is 0 and __text declares nonzero out-of-bounds bytes.
+    zero_fsize_text = bytearray(envelope(5, b""))
+    struct.pack_into("<Q", zero_fsize_text, 32 + 48, 0)  # segment_file_size = 0
+    struct.pack_into("<Q", zero_fsize_text, 32 + 72 + 40, 0x100)  # section size
+    struct.pack_into("<I", zero_fsize_text, 32 + 72 + 48, len(zero_fsize_text) + 0x100)
+    zero_fsize_path = root / "zero-filesize-oob-text.hwx"
+    zero_fsize_path.write_bytes(zero_fsize_text)
+    result = inspect(zero_fsize_path, success=False)
+    assert "exceeds file size" in result.stderr, result.stderr
+
+    # 4. h13_anec must validate load command table bounds when called directly.
+    bad_cmd_bytes = bytearray(h13_multi_task_hwx())
+    struct.pack_into("<I", bad_cmd_bytes, 20, len(bad_cmd_bytes) + 0x100)
+    try:
+        inspect_hwx.h13_anec(bytes(bad_cmd_bytes))
+    except ValueError as err:
+        assert "load command table" in str(err), err
+    else:
+        raise AssertionError("h13_anec accepted command_bytes past EOF")
+
+    # 5. h13_anec must validate LC_SEGMENT_64 command_size >= 72 and
+    # section_count * 80 <= command_size - 72.
+    bad_short_seg = bytearray(32 + 16)
+    struct.pack_into("<8I", bad_short_seg, 0, MAGIC, 0x80, 4, 1, 1, 16, 0, 0)
+    struct.pack_into("<2I", bad_short_seg, 32, 0x19, 16)
+    try:
+        inspect_hwx.h13_anec(bytes(bad_short_seg))
+    except ValueError as err:
+        assert "72" in str(err) or "LC_SEGMENT_64" in str(err), err
+    else:
+        raise AssertionError("h13_anec accepted LC_SEGMENT_64 shorter than 72 bytes")
+
+    bad_sec_count = bytearray(h13_multi_task_hwx())
+    # First command at offset 32 is __FVMLIB LC_SEGMENT_64 (size 72 + 80 = 152, nsects = 1).
+    # Bump nsects to 2 so section table overflows into the next command.
+    struct.pack_into("<I", bad_sec_count, 32 + 64, 2)
+    try:
+        inspect_hwx.h13_anec(bytes(bad_sec_count))
+    except ValueError as err:
+        assert "section" in str(err).lower(), err
+    else:
+        raise AssertionError("h13_anec accepted section_count overflowing command_size")
+
+    # 6. h13_anec must validate __TEXT/__text and __TEXT/__const file ranges.
+    bad_text_region = bytearray(h13_multi_task_hwx())
+    # __TEXT segment starts after two 0x98 __FVMLIB commands: 32 + 2 * 0x98 = 0x150.
+    # __text section header starts at 0x150 + 72 = 0x198; offset field is at +48.
+    struct.pack_into("<I", bad_text_region, 32 + 2 * 0x98 + 72 + 48, len(bad_text_region) + 0x40)
+    try:
+        inspect_hwx.h13_anec(bytes(bad_text_region))
+    except ValueError as err:
+        assert "exceeds file size" in str(err), err
+    else:
+        raise AssertionError("h13_anec accepted out-of-bounds __TEXT/__text region")
+
+    bad_const_region = bytearray(h13_multi_task_hwx())
+    # __const section header starts at 0x150 + 152; offset field is at +48.
+    struct.pack_into("<I", bad_const_region, 32 + 2 * 0x98 + 152 + 48, len(bad_const_region) + 0x40)
+    try:
+        inspect_hwx.h13_anec(bytes(bad_const_region))
+    except ValueError as err:
+        assert "exceeds file size" in str(err), err
+    else:
+        raise AssertionError("h13_anec accepted out-of-bounds __TEXT/__const region")
+
+    # 3b. zero-filesize __TEXT with in-bounds nonzero __text must also fail.
+    zero_fsize_inbounds = bytearray(envelope(5, h14_task()))
+    struct.pack_into("<Q", zero_fsize_inbounds, 32 + 48, 0)  # segment_file_size = 0
+    zero_fsize_inbounds_path = root / "zero-filesize-inbounds-text.hwx"
+    zero_fsize_inbounds_path.write_bytes(zero_fsize_inbounds)
+    result = inspect(zero_fsize_inbounds_path, success=False)
+    assert "zero-filesize" in result.stderr, result.stderr
 
 print("HWX inspection: PASS (multi-task H13 plus source-derived H14 fixtures)")

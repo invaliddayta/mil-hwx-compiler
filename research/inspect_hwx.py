@@ -94,8 +94,16 @@ def inspect_segment(data: bytes, cursor: int, command_size: int, subtype: int) -
         offset = section_fields[4]
         relocation_offset = section_fields[6]
         relocation_count = section_fields[7]
-        if segment_file_size:
+        target = TASK_TARGETS.get(subtype)
+        is_task_section = (
+            target is not None and segment == "__TEXT"
+            and section in ("__text", "__TEXT"))
+        if segment_file_size or (segment == "__TEXT" and size > 0):
             require_region(offset, size, len(data), f"{segment}/{section}")
+        if is_task_section and size > 0 and segment_file_size == 0:
+            raise ValueError(
+                f"{segment}/{section} declares nonzero size 0x{size:x} "
+                "in a zero-filesize segment")
         require_region(
             relocation_offset, relocation_count * 8, len(data),
             f"{segment}/{section} relocation table")
@@ -110,8 +118,7 @@ def inspect_segment(data: bytes, cursor: int, command_size: int, subtype: int) -
             print(
                 f"  relocation[{relocation_index}] "
                 f"address=0x{address:x} info=0x{info:08x}")
-        target = TASK_TARGETS.get(subtype)
-        if target and segment == "__TEXT" and section in ("__text", "__TEXT"):
+        if is_task_section:
             inspect_tasks(split_h14_tasks(data[offset:offset + size]), target)
         section_cursor += 80
 
@@ -119,6 +126,7 @@ def inspect_segment(data: bytes, cursor: int, command_size: int, subtype: int) -
 def h13_anec(data: bytes) -> tuple[bytes, dict[str, int]]:
     _, _, _, _, command_count, command_bytes, _, _ = unpack_from(
         "<8I", data, 0, "Mach-O header")
+    require_region(32, command_bytes, len(data), "H13 load command table")
     cursor = 32
     command_end = cursor + command_bytes
     sections: dict[tuple[str, str], dict[str, int]] = {}
@@ -134,11 +142,19 @@ def h13_anec(data: bytes) -> tuple[bytes, dict[str, int]]:
         kind = unpack_from("<I", data, cursor + 8, "load command kind")[0] \
             if command_size >= 12 else None
         if command == 0x19:
+            if command_size < 72:
+                raise ValueError(
+                    f"H13 LC_SEGMENT_64 at 0x{cursor:x} is shorter than 72 bytes")
             segment_fields = unpack_from(
                 "<2I16s4Q4I", data, cursor, "H13 segment")
             segment = cstring(segment_fields[2])
+            section_count = segment_fields[-2]
+            if section_count * 80 > command_size - 72:
+                raise ValueError(
+                    f"H13 LC_SEGMENT_64 at 0x{cursor:x} declares {section_count} "
+                    f"sections outside command size 0x{command_size:x}")
             section_cursor = cursor + 72
-            for section_index in range(segment_fields[-2]):
+            for section_index in range(section_count):
                 fields = unpack_from(
                     "<16s16s2Q8I", data, section_cursor, "H13 section")
                 section = cstring(fields[0])
@@ -171,6 +187,9 @@ def h13_anec(data: bytes) -> tuple[bytes, dict[str, int]]:
     if task_words_minus_one is None or task_count is None:
         raise ValueError("H13 HWX requires a program task descriptor")
     task_bytes = (task_words_minus_one + 1) * 4
+    require_region(text["offset"], text["size"], len(data), "H13 __TEXT/__text")
+    require_region(
+        constants["offset"], constants["size"], len(data), "H13 __TEXT/__const")
     text_data = data[text["offset"]:text["offset"] + text["size"]]
     inspect_h13_tasks(text_data, task_words_minus_one, task_count)
     constant_offset = constants["offset"] - text["offset"]
